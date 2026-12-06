@@ -207,6 +207,16 @@ export async function signOutUser() {
   await signOut(auth);
 }
 
+export async function getFirebaseIdToken(forceRefresh = false) {
+  if (!auth?.currentUser) return null;
+  try {
+    return await auth.currentUser.getIdToken(forceRefresh);
+  } catch (err) {
+    console.warn('Could not retrieve Firebase ID token:', err?.message || err);
+    return null;
+  }
+}
+
 // Convert web resource to Android-compatible ResourceItemEntity shape while preserving unknown Android fields & Drive metadata
 export function toAndroidCompatibleResource(r) {
   const tagsArr = Array.isArray(r.tags)
@@ -551,13 +561,13 @@ export async function deleteConversationThread(uid, convId) {
   }
 }
 
-export async function loadConversationMessages(uid, convId, msgLimit = 50) {
+export async function loadConversationMessages(uid, convId, msgLimit = 60) {
   if (!db || !uid || !convId) return [];
   try {
     const colRef = collection(db, 'users', uid, 'mimi_conversations', convId, 'messages');
-    const q = query(colRef, orderBy('timestamp', 'asc'), limit(msgLimit));
+    const q = query(colRef, orderBy('timestamp', 'desc'), limit(msgLimit));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() })).reverse();
   } catch (err) {
     recordSubcollectionWarning('mimi_conversations/messages', err);
     return [];

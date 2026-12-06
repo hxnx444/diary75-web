@@ -1,4 +1,5 @@
 import { apiUrl } from './runtime-config.js';
+import { getFirebaseIdToken } from './firebase-client.js';
 
 const MAX_EXTRACTED_CHARS = 200000;
 const PDFJS_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs';
@@ -314,9 +315,17 @@ export async function extractDocumentContentClientFirst(file) {
     const endpoint = apiUrl('/api/extract');
     if (endpoint) {
       try {
-        const formData = new FormData();
-        formData.append('file', file, fileName);
-        const res = await fetch(endpoint, { method: 'POST', body: formData });
+        const sendExtract = async (forceRefresh = false) => {
+          const formData = new FormData();
+          formData.append('file', file, fileName);
+          const idToken = await getFirebaseIdToken(forceRefresh);
+          const headers = idToken ? { Authorization: `Bearer ${idToken}` } : {};
+          return await fetch(endpoint, { method: 'POST', headers, body: formData });
+        };
+        let res = await sendExtract(false);
+        if (res.status === 401) {
+          res = await sendExtract(true);
+        }
         if (res.ok) {
           return await res.json();
         }

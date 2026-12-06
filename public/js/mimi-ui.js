@@ -9,8 +9,10 @@ import {
   saveMemoryRecord,
   deleteMemoryRecord,
   fetchExtractedContent,
+  fetchExtractedContentPage,
   downloadResourceBlob,
   saveExtractedContent,
+  getFirebaseIdToken,
   isWebDownloadUrl,
   hasCloudBinary,
   inferStorageProvider,
@@ -57,7 +59,7 @@ export function createMimiController({
   onPromptInput,
   onToast,
 }) {
-  let mimiStatus = { configured: false, checklist: [], model: 'gemini-4-hydrogen' };
+  let mimiStatus = { configured: false, checklist: [], model: 'gemini-2.5-flash' };
   let conversations = [];
   let convLastDoc = null;
   let activeConvId = null;
@@ -74,7 +76,7 @@ export function createMimiController({
       mimiStatus = {
         configured: false,
         reason: 'STATIC_HOSTING',
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-2.5-flash',
         runtime: isGitHubPages() ? 'github-pages-static' : 'static',
         appCheckConfigured: false,
         checklist: [
@@ -111,6 +113,25 @@ export function createMimiController({
     renderStatusBanner();
   }
 
+  async function warmExtractedCache(uid) {
+    if (!uid) return;
+    try {
+      let cursor = null;
+      for (let page = 0; page < 2; page++) {
+        const res = await fetchExtractedContentPage(uid, 50, cursor);
+        for (const docItem of res.items || []) {
+          if (docItem?.resourceId && !extractedCache.has(docItem.resourceId)) {
+            extractedCache.set(docItem.resourceId, docItem);
+          }
+        }
+        if (!res.lastDoc) break;
+        cursor = res.lastDoc;
+      }
+    } catch (err) {
+      console.warn('Extracted content cache warm notice:', err?.message || err);
+    }
+  }
+
   async function loadUserMimiState() {
     const uid = getUid();
     if (!uid) {
@@ -126,6 +147,7 @@ export function createMimiController({
     const [convPage, memList] = await Promise.all([
       listConversationsPage(uid, 25, null),
       listMemories(uid, 60),
+      warmExtractedCache(uid),
     ]);
 
     conversations = convPage.items || [];
@@ -645,12 +667,27 @@ export function createMimiController({
         if (!chatEndpoint) {
           throw new Error('No Node.js backend URL configured for Mimi AI on static GitHub Pages.');
         }
-        const res = await fetch(chatEndpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        const data = await res.json();
+
+        const sendChat = async (forceRefresh = false) => {
+          const idToken = await getFirebaseIdToken(forceRefresh);
+          if (!idToken) {
+            throw new Error('Sign in with Google first to send authenticated requests to Mimi.');
+          }
+          return await fetch(chatEndpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify(payload),
+          });
+        };
+
+        let res = await sendChat(false);
+        if (res.status === 401) {
+          res = await sendChat(true);
+        }
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(data.error || `HTTP ${res.status}`);
         }
@@ -950,18 +987,26 @@ export function createMimiController({
           pc.resolved = true;
           pc.resolutionText = `Delete failed: ${err?.message || 'Error'}`;
         }
+        const currentUid = getUid();
+        if (currentUid && activeConvId && msg?.id) {
+          await saveConversationMessage(currentUid, activeConvId, msg).catch(() => {});
+        }
         renderMessages();
       });
     });
 
     container.querySelectorAll('[data-confirm-no]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         const cid = btn.dataset.confirmNo;
         const msg = activeMessages.find((m) => m.pendingConfirmations?.some((p) => p.id === cid));
         const pc = msg?.pendingConfirmations?.find((p) => p.id === cid);
         if (!pc) return;
         pc.resolved = true;
         pc.resolutionText = 'Deletion cancelled by user.';
+        const currentUid = getUid();
+        if (currentUid && activeConvId && msg?.id) {
+          await saveConversationMessage(currentUid, activeConvId, msg).catch(() => {});
+        }
         renderMessages();
       });
     });
