@@ -5,6 +5,66 @@ export function generateActivityId() {
   return `act_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+export function generateSecureOperationId() {
+  const buf = new Uint8Array(16);
+  crypto.getRandomValues(buf);
+  const hex = Array.from(buf).map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `op_${Date.now()}_${hex}`;
+}
+
+export async function computeCanonicalStateHash(actionType, affectedResourceIds = [], targetFolderIds = [], resources = []) {
+  if (!actionType) throw new Error('Action type required for state hashing.');
+  const sortedResIds = [...affectedResourceIds].sort();
+  const sortedFolderIds = [...targetFolderIds].sort();
+
+  const resourceVersions = sortedResIds.map((id) => {
+    const r = resources.find((item) => item && item.id === id);
+    if (!r) {
+      throw new Error(`Fail-closed: Resource "${id}" not found for state hashing.`);
+    }
+    const versionKey = Number(r.updatedAt) || Number(r.createdAt) || 0;
+    const checksum = String(r.checksum || r.localChecksum || '');
+    if (!r.id || !versionKey) {
+      throw new Error(`Fail-closed: Missing critical version metadata for resource "${id}".`);
+    }
+    return `${r.id}:${versionKey}:${checksum}`;
+  });
+
+  const payloadStr = JSON.stringify({
+    actionType,
+    sortedResIds,
+    sortedFolderIds,
+    resourceVersions,
+  });
+
+  const encoder = new TextEncoder();
+  const data = encoder.encode(payloadStr);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+const VALID_STATE_TRANSITIONS = {
+  PLANNED: ['AWAITING_CONFIRMATION', 'EXECUTING', 'CANCELLED', 'EXPIRED'],
+  AWAITING_CONFIRMATION: ['EXECUTING', 'CANCELLED', 'EXPIRED'],
+  EXECUTING: ['VERIFYING', 'RECOVERY_REQUIRED', 'FAILED'],
+  VERIFYING: ['COMPLETED', 'PARTIALLY_COMPLETED', 'RECOVERY_REQUIRED', 'FAILED'],
+  COMPLETED: [],
+  PARTIALLY_COMPLETED: ['RECOVERY_REQUIRED'],
+  RECOVERY_REQUIRED: ['COMPLETED', 'FAILED'],
+  FAILED: [],
+  CANCELLED: [],
+  EXPIRED: [],
+};
+
+export function validateStateTransition(currentState, nextState) {
+  const allowed = VALID_STATE_TRANSITIONS[currentState] || [];
+  if (!allowed.includes(nextState)) {
+    throw new Error(`Invalid state transition from "${currentState}" to "${nextState}".`);
+  }
+  return true;
+}
+
 export function resolveTargetFolder(folders, query, contextParentId = null) {
   return findFolderByNameOrId(folders, query, contextParentId);
 }

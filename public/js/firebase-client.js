@@ -819,3 +819,55 @@ export async function reconcileSearchIndex(uid, resources = [], extractedCache =
   }
 }
 
+export async function saveConfirmationRecord(uid, confirmation) {
+  if (!db || !uid) throw new Error('Sign in with Google required for confirmation.');
+  if (!confirmation?.opId) throw new Error('Missing operation ID for confirmation.');
+  const record = {
+    opId: String(confirmation.opId),
+    userId: String(uid),
+    actionType: String(confirmation.actionType || 'organization'),
+    affectedResourceIds: Array.isArray(confirmation.affectedResourceIds) ? confirmation.affectedResourceIds : [],
+    targetFolderIds: Array.isArray(confirmation.targetFolderIds) ? confirmation.targetFolderIds : [],
+    stateHash: String(confirmation.stateHash || ''),
+    createdAt: Number(confirmation.createdAt) || Date.now(),
+    expiresAt: Number(confirmation.expiresAt) || (Date.now() + 15 * 60 * 1000),
+    status: 'PENDING',
+  };
+  const confRef = doc(db, 'users', uid, 'mimi_confirmations', record.opId);
+  await setDoc(confRef, record);
+  return record;
+}
+
+export async function consumeConfirmationTransaction(uid, opId, expectedAction, expectedResourceIds = [], expectedFolderIds = [], expectedStateHash = '') {
+  if (!db || !uid || !opId) throw new Error('Invalid parameters for confirmation consumption.');
+  const confRef = doc(db, 'users', uid, 'mimi_confirmations', opId);
+
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(confRef);
+    if (!snap.exists()) {
+      throw new Error(`Confirmation record "${opId}" not found.`);
+    }
+    const data = snap.data() || {};
+    if (data.userId !== uid) {
+      throw new Error('Operation ownership mismatch.');
+    }
+    if (data.status !== 'PENDING') {
+      throw new Error(`Confirmation "${opId}" is no longer pending (status: ${data.status}). Replay or concurrent consumption blocked.`);
+    }
+    if (Date.now() > Number(data.expiresAt)) {
+      tx.set(confRef, { ...data, status: 'EXPIRED' }, { merge: true });
+      throw new Error(`Confirmation "${opId}" has expired.`);
+    }
+    if (data.actionType !== expectedAction) {
+      throw new Error(`Confirmation action mismatch: expected "${expectedAction}", got "${data.actionType}".`);
+    }
+    if (data.stateHash !== expectedStateHash) {
+      throw new Error('Resource state has changed since confirmation was issued. Operation must be re-planned.');
+    }
+
+    tx.set(confRef, { ...data, status: 'CONSUMED', consumedAt: Date.now() }, { merge: true });
+    return { ok: true, confirmed: data };
+  });
+}
+
+
