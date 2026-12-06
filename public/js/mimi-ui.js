@@ -15,6 +15,7 @@ import {
 } from './firebase-client.js';
 import { extractFileViaServer } from './upload-manager.js';
 import { findFolderByNameOrId, isDescendantOrSelf } from './folder-tree.js';
+import { apiUrl, isGitHubPages } from './runtime-config.js';
 
 function escapeHtml(str = '') {
   return String(str)
@@ -65,8 +66,35 @@ export function createMimiController({
   let lastError = '';
 
   async function checkServerStatus() {
+    const statusEndpoint = apiUrl('/api/mimi/status');
+    if (!statusEndpoint) {
+      mimiStatus = {
+        configured: false,
+        reason: 'STATIC_HOSTING',
+        model: 'gemini-4-hydrogen',
+        runtime: isGitHubPages() ? 'github-pages-static' : 'static',
+        appCheckConfigured: false,
+        checklist: [
+          {
+            id: 'static_pages',
+            label: 'Static Frontend Mode (GitHub Pages)',
+            ok: true,
+            detail: 'Firebase Auth, Firestore sync, Storage uploads, folders, and previews run directly in your browser.',
+          },
+          {
+            id: 'node_backend',
+            label: 'Node.js Backend Required for Mimi Gemini AI',
+            ok: false,
+            detail: 'GitHub Pages cannot execute server.js or protect GEMINI_API_KEY. Host server.js on a free Node host (e.g. Render/Railway/Fly) with GEMINI_API_KEY, then enter its URL in Settings (⚙️).',
+          },
+        ],
+      };
+      renderStatusBanner();
+      return;
+    }
+
     try {
-      const res = await fetch('/api/mimi/status');
+      const res = await fetch(statusEndpoint);
       if (res.ok) {
         mimiStatus = await res.json();
       }
@@ -74,7 +102,7 @@ export function createMimiController({
       mimiStatus = {
         configured: false,
         reason: 'SERVER_UNREACHABLE',
-        checklist: [{ id: 'server', label: 'Server Connection', ok: false, detail: err?.message || 'Cannot reach /api/mimi/status' }],
+        checklist: [{ id: 'server', label: 'Server Connection', ok: false, detail: err?.message || 'Cannot reach backend /api/mimi/status' }],
       };
     }
     renderStatusBanner();
@@ -605,7 +633,11 @@ export function createMimiController({
 
       while (loopCount < 5) {
         loopCount++;
-        const res = await fetch('/api/mimi/chat', {
+        const chatEndpoint = apiUrl('/api/mimi/chat');
+        if (!chatEndpoint) {
+          throw new Error('No Node.js backend URL configured for Mimi AI on static GitHub Pages.');
+        }
+        const res = await fetch(chatEndpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),

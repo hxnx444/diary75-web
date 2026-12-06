@@ -1,8 +1,9 @@
-const CACHE_NAME = 'diary75-pwa-v2';
+const CACHE_NAME = 'diary75-pwa-v3';
 const ASSETS_TO_CACHE = [
-  '/',
-  '/manifest.json',
-  '/css/styles.css',
+  './',
+  './manifest.json',
+  './public/css/styles.css',
+  './public/js/app.js',
 ];
 
 self.addEventListener('install', (event) => {
@@ -27,7 +28,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (
     event.request.method !== 'GET' ||
-    url.pathname.startsWith('/api/') ||
+    url.pathname.includes('/api/') ||
     url.origin.includes('firestore.googleapis.com') ||
     url.origin.includes('firebasestorage.googleapis.com') ||
     url.origin.includes('googleapis.com') ||
@@ -37,7 +38,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first for app assets so updates are reflected immediately
   event.respondWith(
     fetch(event.request).catch(() => caches.match(event.request))
   );

@@ -21,6 +21,30 @@ const upload = multer({
 
 app.use(express.json({ limit: '15mb' }));
 
+// Origin-checked CORS so GitHub Pages static frontend can talk to a separately hosted Node backend
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  const extraOrigin = process.env.ALLOWED_ORIGIN ? process.env.ALLOWED_ORIGIN.replace(/\/+$/, '') : '';
+  const isAllowed =
+    origin &&
+    (origin === 'https://hxnx444.github.io' ||
+      origin.endsWith('.run.app') ||
+      origin.startsWith('http://localhost:') ||
+      origin.startsWith('http://127.0.0.1:') ||
+      (extraOrigin && origin === extraOrigin));
+
+  if (isAllowed) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  }
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  next();
+});
+
 app.get('/api/firebase-config', (_req, res) => {
   const apiKey = process.env.FIREBASE_API_KEY || '';
   if (!apiKey) {
@@ -94,18 +118,20 @@ app.post('/api/mimi/chat', async (req, res) => {
   }
 });
 
+app.use('/public', express.static(path.join(__dirname, 'public')));
+app.use('/diary75-web/public', express.static(path.join(__dirname, 'public')));
 app.use('/css', express.static(path.join(__dirname, 'public', 'css')));
 app.use('/js', express.static(path.join(__dirname, 'public', 'js')));
 
-app.get('/manifest.json', (_req, res) => {
+app.get(['/manifest.json', '/diary75-web/manifest.json'], (_req, res) => {
   res.sendFile(path.join(__dirname, 'manifest.json'));
 });
 
-app.get('/sw.js', (_req, res) => {
+app.get(['/sw.js', '/diary75-web/sw.js'], (_req, res) => {
   res.sendFile(path.join(__dirname, 'sw.js'));
 });
 
-app.get(['/', '/index.html', '/Diary75_Web.html'], (_req, res) => {
+app.get(['/', '/index.html', '/Diary75_Web.html', '/diary75-web', '/diary75-web/', '/diary75-web/index.html'], (_req, res) => {
   res.sendFile(path.join(__dirname, 'index.html'));
 });
 

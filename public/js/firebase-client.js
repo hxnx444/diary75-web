@@ -33,6 +33,7 @@ import {
   initializeAppCheck,
   ReCaptchaV3Provider,
 } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-app-check.js';
+import { apiUrl } from './runtime-config.js';
 
 // Existing Diary75 Firebase public web SDK configuration (overridable via /api/firebase-config)
 const DEFAULT_FIREBASE_CONFIG = {
@@ -41,7 +42,7 @@ const DEFAULT_FIREBASE_CONFIG = {
   projectId: 'gen-lang-client-0165446574',
   storageBucket: 'gen-lang-client-0165446574.firebasestorage.app',
   messagingSenderId: '720853656784',
-  appId: '1:720853656784:web:diary75laptopweb',
+  appId: '1:720853656784:web:0d46670da3222e05c22ad5',
 };
 const DEFAULT_DATABASE_ID = 'ai-studio-android-softhott-48573ea7-6f13-4acc-9db8-68294f96c7de';
 
@@ -81,20 +82,23 @@ export async function initFirebase() {
   let databaseId = DEFAULT_DATABASE_ID;
   let appCheckSiteKey = '';
 
-  try {
-    const res = await fetch('/api/firebase-config');
-    if (res.ok) {
-      const data = await res.json();
-      if (data.configured && data.config?.apiKey) {
-        config = data.config;
-        databaseId = data.databaseId || DEFAULT_DATABASE_ID;
+  const configEndpoint = apiUrl('/api/firebase-config');
+  if (configEndpoint) {
+    try {
+      const res = await fetch(configEndpoint);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.configured && data.config?.apiKey) {
+          config = data.config;
+          databaseId = data.databaseId || DEFAULT_DATABASE_ID;
+        }
+        if (data.appCheckSiteKey) {
+          appCheckSiteKey = data.appCheckSiteKey;
+        }
       }
-      if (data.appCheckSiteKey) {
-        appCheckSiteKey = data.appCheckSiteKey;
-      }
+    } catch (err) {
+      console.warn('Could not fetch /api/firebase-config, using default project config:', err);
     }
-  } catch (err) {
-    console.warn('Could not fetch /api/firebase-config, using default project config:', err);
   }
 
   try {

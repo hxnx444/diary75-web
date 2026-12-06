@@ -7,11 +7,11 @@
   <meta name="description" content="Y2K Pixel Bubblegum Personal Resource Manager with real-time Android sync, Firebase Storage, and Mimi Gemini AI Companion.">
   <meta property="og:title" content="Diary75 • Personal Resource Manager">
   <meta property="og:description" content="Y2K Pixel Bubblegum Personal Resource Manager with real-time Android sync, Firebase Storage, and Mimi Gemini AI Companion.">
-  <link rel="manifest" href="manifest.json">
+  <link rel="manifest" href="./manifest.json">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&family=Pixelify+Sans:wght@400;500;600;700&family=Press+Start+2P&family=Silkscreen:wght@400;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/css/styles.css">
+  <link rel="stylesheet" href="./public/css/styles.css">
 </head>
 <body>
 
@@ -414,11 +414,11 @@
 
   <div id="toast-stack"></div>
 
-  <script type="module" src="/js/app.js"></script>
+  <script type="module" src="./public/js/app.js"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('sw.js').catch((err) => {
+        navigator.serviceWorker.register('./sw.js').catch((err) => {
           console.warn('Service worker registration notice:', err);
         });
       });

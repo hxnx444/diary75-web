@@ -26,6 +26,7 @@ import {
 import { UploadQueueManager, formatBytes } from './upload-manager.js';
 import { createPreviewController } from './preview-modal.js';
 import { createMimiController } from './mimi-ui.js';
+import { getBackendBaseUrl, setBackendBaseUrl, isGitHubPages } from './runtime-config.js';
 
 function escapeHtml(str = '') {
   return String(str)
@@ -1063,13 +1064,14 @@ function openDiagnosticsModal() {
   const modal = document.getElementById('diag-modal');
   const body = document.getElementById('diag-modal-body');
   const mimiStat = mimiCtrl.getStatus();
+  const backendBase = getBackendBaseUrl();
 
   const rows = [
     ['Firebase Project', diagnostics.projectId, diagnostics.firebaseInitialized],
     ['Firestore Database ID', diagnostics.databaseId, diagnostics.firebaseInitialized],
     ['Google Authentication', currentUser ? `Signed in as ${currentUser.email}` : (diagnostics.authError || 'Not signed in'), Boolean(currentUser)],
     ['Vault Real-Time Sync', diagnostics.vaultSyncError || diagnostics.vaultSyncStatus, diagnostics.vaultSyncStatus === 'connected'],
-    ['Mimi Gemini Runtime', mimiStat.configured ? `Active (${mimiStat.model})` : 'GEMINI_API_KEY missing in Settings > Secrets', mimiStat.configured],
+    ['Mimi Gemini Runtime', mimiStat.configured ? `Active (${mimiStat.model})` : (mimiStat.reason === 'STATIC_HOSTING' ? 'Static mode (connect Node.js backend URL below)' : 'GEMINI_API_KEY missing on backend'), mimiStat.configured],
     ['Firebase App Check', diagnostics.appCheckInitialized ? 'Configured' : 'Optional (FIREBASE_APP_CHECK_SITE_KEY not set)', diagnostics.appCheckInitialized],
   ];
 
@@ -1081,6 +1083,21 @@ function openDiagnosticsModal() {
           <span style="font-size:11.5px;">Ensure Firestore rules allow <code>match /users/{userId}/{document=**} { allow read, write: if request.auth != null && request.auth.uid == userId; }</code></span>
         </div>`
       : '';
+
+  const backendConfigHtml = `
+    <div class="pixel-card" style="background:var(--cream); margin-top:6px;">
+      <div style="font-family:var(--font-accent); font-size:10px; color:var(--deep-cherry); margin-bottom:4px;">
+        SEPARATE NODE.JS BACKEND URL (${isGitHubPages() ? 'GITHUB PAGES STATIC MODE' : 'OPTIONAL OVERRIDE'})
+      </div>
+      <div style="font-size:11.5px; color:var(--ink-secondary); margin-bottom:6px;">
+        GitHub Pages serves static files only. To enable Mimi AI &amp; PDF/Office parsing from GitHub Pages, deploy <code>server.js</code> to a free Node host (e.g. Render/Railway) and enter its URL here (never enter API keys in the browser).
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <input type="url" id="diag-backend-url" class="pixel-input" style="flex:1; min-width:200px;" placeholder="https://your-diary75-backend.onrender.com" value="${escapeHtml(backendBase || '')}">
+        <button class="pixel-btn pixel-btn-pink" id="diag-save-backend-btn">SAVE &amp; TEST</button>
+      </div>
+    </div>
+  `;
 
   body.innerHTML =
     rows
@@ -1094,7 +1111,21 @@ function openDiagnosticsModal() {
           <span class="pixel-badge ${ok ? 'badge-mint' : 'badge-danger'}">${ok ? 'OK' : 'CHECK'}</span>
         </div>`
       )
-      .join('') + warningsHtml;
+      .join('') +
+    backendConfigHtml +
+    warningsHtml;
+
+  document.getElementById('diag-save-backend-btn')?.addEventListener('click', async () => {
+    const val = document.getElementById('diag-backend-url')?.value || '';
+    try {
+      setBackendBaseUrl(val);
+      await mimiCtrl.checkServerStatus();
+      openDiagnosticsModal();
+      showToast('Backend URL updated and tested.', 'success');
+    } catch (err) {
+      showToast(err?.message || 'Invalid URL.', 'error');
+    }
+  });
 
   modal.style.display = 'flex';
 }

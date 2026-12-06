@@ -1,8 +1,9 @@
 {
   "name": "Diary75 Personal Resource Manager",
   "short_name": "Diary75",
-  "description": "Y2K Pixel Bubblegum Personal Resource Manager with real-time Android sync and Firebase Storage.",
-  "start_url": "/",
+  "description": "Y2K Pixel Bubblegum Personal Resource Manager with real-time Android sync, Firebase Storage, and Mimi AI.",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#FFF0F6",
   "theme_color": "#FF83B7",

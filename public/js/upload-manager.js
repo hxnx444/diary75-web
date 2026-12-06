@@ -3,6 +3,7 @@ import {
   saveExtractedContent,
   upsertResourceRecord,
 } from './firebase-client.js';
+import { apiUrl } from './runtime-config.js';
 
 export const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25MB
 
@@ -53,10 +54,39 @@ export function validateFile(file) {
   return { valid: true };
 }
 
+const PLAIN_TEXT_EXTS = new Set([
+  'txt', 'md', 'markdown', 'csv', 'json', 'log', 'yaml', 'yml', 'py', 'js', 'ts', 'html', 'css', 'xml',
+]);
+
 export async function extractFileViaServer(file) {
+  const endpoint = apiUrl('/api/extract');
+  const ext = getExtension(file.name);
+
+  if (!endpoint) {
+    if (PLAIN_TEXT_EXTS.has(ext) || (file.type || '').startsWith('text/')) {
+      try {
+        const text = (await file.text()).trim();
+        return {
+          status: text ? 'extracted' : 'downloaded',
+          text: text.slice(0, 200000),
+          error: text ? '' : 'Text file is empty.',
+          meta: { charCount: text.length, clientExtracted: true },
+        };
+      } catch (err) {
+        return { status: 'downloaded', text: '', error: err?.message || 'Could not read text file.', meta: {} };
+      }
+    }
+    return {
+      status: 'downloaded',
+      text: '',
+      error: 'Uploaded to Firebase Storage. PDF/Office text extraction requires a connected Node.js backend (server.js).',
+      meta: {},
+    };
+  }
+
   const formData = new FormData();
   formData.append('file', file, file.name);
-  const res = await fetch('/api/extract', {
+  const res = await fetch(endpoint, {
     method: 'POST',
     body: formData,
   });
