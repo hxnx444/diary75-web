@@ -9,17 +9,6 @@ import { getMimiStatus, runMimiTurn } from './lib/mimi-agent.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-let appletOAuthClientId = '';
-try {
-  const appletCfgPath = path.join(__dirname, 'firebase-applet-config.json');
-  if (fs.existsSync(appletCfgPath)) {
-    const parsedCfg = JSON.parse(fs.readFileSync(appletCfgPath, 'utf-8'));
-    appletOAuthClientId = String(parsedCfg?.oAuthClientId || '').trim();
-  }
-} catch (err) {
-  console.warn('Could not read firebase-applet-config.json:', err?.message || err);
-}
-
 const app = express();
 const PORT = 3000;
 const HOST = '0.0.0.0';
@@ -59,7 +48,7 @@ app.use((req, res, next) => {
 
 app.get('/api/firebase-config', (_req, res) => {
   const apiKey = process.env.FIREBASE_API_KEY || '';
-  const driveOAuthClientId = (process.env.DRIVE_OAUTH_CLIENT_ID || appletOAuthClientId || '').trim();
+  const driveOAuthClientId = (process.env.DRIVE_OAUTH_CLIENT_ID || '').trim();
   if (!apiKey) {
     return res.json({
       configured: false,

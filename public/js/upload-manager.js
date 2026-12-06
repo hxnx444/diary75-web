@@ -4,7 +4,7 @@ import {
 } from './firebase-client.js';
 import {
   uploadFileToDriveResumable,
-  hasValidDriveToken,
+  ensureValidDriveToken,
   DriveAuthExpiredError,
 } from './drive-client.js';
 import { extractDocumentContentClientFirst } from './browser-extractor.js';
@@ -312,21 +312,13 @@ export class UploadQueueManager {
       return;
     }
 
-    if (!hasValidDriveToken()) {
-      item.status = 'auth_paused';
-      item.error = 'Google Drive authorization required or expired. Connect Drive to resume this upload.';
-      this.onDriveAuthRequired?.();
-      this.notify();
-      this.processNext();
-      return;
-    }
-
     this.activeCount++;
     item.status = 'uploading';
     item.progress = 0;
     this.notify();
 
     try {
+      await ensureValidDriveToken({ allowSilentRefresh: true });
       const targetDriveFolderId = await this.ensureDriveFolderReady(item.folder);
       const { cancel, promise } = uploadFileToDriveResumable({
         file: item.file,

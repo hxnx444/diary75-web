@@ -19,6 +19,11 @@ import {
 import {
   connectGoogleDrive,
   disconnectGoogleDrive,
+  initDriveAuth,
+  verifyDriveConnection,
+  shouldAttemptSilentRestore,
+  setDriveAccountHint,
+  clearDriveAccountHint,
   subscribeDriveAuth,
   ensureDiary75RootFolder,
   ensureDriveFolderForLogicalFolder,
@@ -31,6 +36,7 @@ import {
   getCustomDriveClientId,
   getDriveDiagnostics,
   resolveDriveClientId,
+  DEFAULT_DRIVE_CLIENT_ID,
   DriveAuthExpiredError,
 } from './drive-client.js';
 import {
@@ -205,7 +211,6 @@ async function ensureDriveFolderReady(folderObj) {
 async function handleConnectOrReconnectDrive({ silentSuccess = false } = {}) {
   try {
     await connectGoogleDrive({
-      prompt: getDriveDiagnostics().state === 'expired' ? '' : 'consent',
       loginHint: currentUser?.email || '',
     });
     driveBannerDismissed = false;
@@ -529,6 +534,12 @@ function renderDriveUi(driveDiag = getDriveDiagnostics()) {
     if (driveDiag.connected) {
       badge.textContent = 'DRIVE: READY';
       badge.className = 'pixel-badge badge-mint';
+    } else if (driveDiag.state === 'restoring') {
+      badge.textContent = 'DRIVE: RESTORING...';
+      badge.className = 'pixel-badge badge-lavender';
+    } else if (driveDiag.state === 'reconnect_required') {
+      badge.textContent = 'DRIVE: RECONNECT';
+      badge.className = 'pixel-badge badge-danger';
     } else if (driveDiag.state === 'expired') {
       badge.textContent = 'DRIVE: EXPIRED';
       badge.className = 'pixel-badge badge-danger';
@@ -541,7 +552,9 @@ function renderDriveUi(driveDiag = getDriveDiagnostics()) {
   if (btn) {
     if (driveDiag.connected) {
       btn.textContent = '☁ DISCONNECT DRIVE';
-    } else if (driveDiag.state === 'expired') {
+    } else if (driveDiag.state === 'restoring') {
+      btn.textContent = '⏳ RESTORING DRIVE...';
+    } else if (driveDiag.state === 'reconnect_required' || driveDiag.state === 'expired') {
       btn.textContent = '↻ RECONNECT DRIVE';
     } else {
       btn.textContent = '☁ CONNECT GOOGLE DRIVE';
@@ -553,16 +566,23 @@ function renderDriveUi(driveDiag = getDriveDiagnostics()) {
     const needsAttention =
       currentUser &&
       !driveDiag.connected &&
+      driveDiag.state !== 'restoring' &&
       !driveBannerDismissed &&
-      (driveDiag.state === 'expired' || hasPausedUploads);
+      (driveDiag.state === 'reconnect_required' || driveDiag.state === 'expired' || hasPausedUploads);
 
     if (needsAttention) {
       banner.style.display = 'flex';
       if (bannerText) {
-        bannerText.innerHTML =
-          driveDiag.state === 'expired'
-            ? '<strong>Google Drive Session Expired:</strong> Reconnect Google Drive (<code>drive.file</code>) to resume uploads and access Drive files.'
-            : '<strong>Google Drive Authorization Needed:</strong> Connect Google Drive to upload or access Drive files.';
+        if (driveDiag.state === 'reconnect_required') {
+          bannerText.innerHTML =
+            '<strong>Google Drive Reconnect Required:</strong> Your Diary75 Library folder and synced files are preserved. Click <strong>Reconnect Drive</strong> once to issue a fresh access token without re-granting consent.';
+        } else if (driveDiag.state === 'expired') {
+          bannerText.innerHTML =
+            '<strong>Google Drive Session Expired:</strong> Reconnect Google Drive (<code>drive.file</code>) to resume uploads and access Drive files.';
+        } else {
+          bannerText.innerHTML =
+            '<strong>Google Drive Authorization Needed:</strong> Connect Google Drive to upload or access Drive files.';
+        }
       }
     } else {
       banner.style.display = 'none';
@@ -1341,11 +1361,21 @@ async function openDiagnosticsModal() {
   const customDriveClientId = getCustomDriveClientId();
   const backendBase = getBackendBaseUrl();
 
+  const remainingMins =
+    driveDiag.connected && driveDiag.expiresAt
+      ? Math.max(1, Math.round((driveDiag.expiresAt - Date.now()) / 60000))
+      : 0;
+  const activeRoot = driveRootFolderId || driveDiag.rootFolderId;
+
   const driveSummary = driveDiag.connected
-    ? `Connected (drive.file)${driveRootFolderId ? ` • Root Folder: ${driveRootFolderId}` : ''}`
-    : driveDiag.state === 'expired'
-      ? 'Token Expired — Reconnect Drive'
-      : 'Not Connected (Separate from Firebase Sign-In)';
+    ? `Connected (drive.file)${driveDiag.verifiedDriveEmail ? ` • ${driveDiag.verifiedDriveEmail}` : ''}${remainingMins ? ` • Token ~${remainingMins}m left` : ''}${activeRoot ? ` • Root Folder: ${activeRoot}` : ''}`
+    : driveDiag.state === 'restoring'
+      ? 'Restoring Google Drive session silently...'
+      : driveDiag.state === 'reconnect_required'
+        ? `Reconnect Required (Session metadata preserved${activeRoot ? ` • Root Folder: ${activeRoot}` : ''})`
+        : driveDiag.state === 'expired'
+          ? 'Token Expired — Reconnect Drive'
+          : 'Not Connected (Separate from Firebase Sign-In)';
 
   const rows = [
     ['Firebase Project', diagnostics.projectId, diagnostics.firebaseInitialized],
@@ -1369,15 +1399,19 @@ async function openDiagnosticsModal() {
   const driveConfigHtml = `
     <div class="pixel-card" style="background:var(--cream); margin-top:6px;">
       <div style="font-family:var(--font-accent); font-size:10px; color:var(--deep-cherry); margin-bottom:4px;">
-        GOOGLE DRIVE OAUTH CLIENT ID (PUBLIC)
+        GOOGLE DRIVE OAUTH CLIENT ID &amp; SESSION DIAGNOSTICS
       </div>
       <div style="font-size:11.5px; color:var(--ink-secondary); margin-bottom:6px;">
-        Active Client ID: <code>${escapeHtml(resolvedDriveClientId || 'Not configured')}</code><br>
-        Note: AI Studio provisioned Drive OAuth on project <code>794066296786</code>. For Android &amp; Web to share the same <code>drive.file</code> access on existing files, set a Web OAuth Client ID from Firebase project <code>gen-lang-client-0165446574</code> (project # <code>720853656784</code>) here or via <code>DRIVE_OAUTH_CLIENT_ID</code>.
+        Active Client ID: <code>${escapeHtml(resolvedDriveClientId || DEFAULT_DRIVE_CLIENT_ID)}</code><br>
+        State: <code>${escapeHtml(driveDiag.state)}</code> • Previously Authorized: <code>${driveDiag.wasAuthorized ? 'yes' : 'no'}</code> • GIS Loaded: <code>${driveDiag.gisLoaded ? 'yes' : 'pending'}</code>
+        ${driveDiag.lastError ? `<br><span style="color:var(--danger);">Last Drive Notice: ${escapeHtml(driveDiag.lastError)}</span>` : ''}
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+        <button class="pixel-btn pixel-btn-pink" id="diag-drive-connect-btn">${driveDiag.connected ? '↻ REVERIFY DRIVE API' : '☁ CONNECT / RECONNECT DRIVE'}</button>
       </div>
       <div style="display:flex; gap:6px; flex-wrap:wrap;">
-        <input type="text" id="diag-drive-client-id" class="pixel-input" style="flex:1; min-width:200px;" placeholder="720853656784-xxxx.apps.googleusercontent.com" value="${escapeHtml(customDriveClientId || '')}">
-        <button class="pixel-btn pixel-btn-pink" id="diag-save-drive-client-btn">SAVE CLIENT ID</button>
+        <input type="text" id="diag-drive-client-id" class="pixel-input" style="flex:1; min-width:200px;" placeholder="${escapeHtml(DEFAULT_DRIVE_CLIENT_ID)}" value="${escapeHtml(customDriveClientId || '')}">
+        <button class="pixel-btn" id="diag-save-drive-client-btn">SAVE OVERRIDE</button>
       </div>
     </div>
   `;
@@ -1414,11 +1448,27 @@ async function openDiagnosticsModal() {
     backendConfigHtml +
     warningsHtml;
 
+  document.getElementById('diag-drive-connect-btn')?.addEventListener('click', async () => {
+    if (hasValidDriveToken()) {
+      try {
+        await verifyDriveConnection();
+        await ensureDriveReadyAndRoot();
+        showToast('Google Drive API verified and Diary75 Library root folder ready!', 'success');
+      } catch (err) {
+        showToast(err?.message || 'Drive verification failed.', 'error');
+      }
+      openDiagnosticsModal();
+    } else {
+      await handleConnectOrReconnectDrive();
+      openDiagnosticsModal();
+    }
+  });
+
   document.getElementById('diag-save-drive-client-btn')?.addEventListener('click', () => {
     const val = document.getElementById('diag-drive-client-id')?.value || '';
     setCustomDriveClientId(val);
     openDiagnosticsModal();
-    showToast(val.trim() ? 'Drive OAuth Client ID override saved. Click Connect Drive to authorize.' : 'Cleared Drive OAuth Client ID override.', 'success');
+    showToast(val.trim() ? 'Drive OAuth Client ID override saved. Click Connect Drive to authorize.' : 'Cleared Drive OAuth Client ID override (using default).', 'success');
   });
 
   document.getElementById('diag-save-backend-btn')?.addEventListener('click', async () => {
@@ -1494,13 +1544,24 @@ window.addEventListener('DOMContentLoaded', async () => {
     renderDriveUi(driveDiag);
   });
 
+  // Pre-initialize GIS and restore prior Drive authorization silently when browser session allows
+  initDriveAuth().then(async (diag) => {
+    if (diag.connected && currentUser) {
+      await ensureDriveReadyAndRoot().catch(() => {});
+      uploadManager.retryAuthPaused();
+    }
+  });
+
   subscribeAuth(async (user) => {
     currentUser = user;
     if (user) {
       vaultLoadedOnce = false;
+      if (user.email) {
+        setDriveAccountHint(user.email);
+      }
       subscribeDiaryVault(
         user.uid,
-        (vault) => {
+        async (vault) => {
           resources = vault.resources;
           folders = ensureFolderIntegrity(vault.folders, resources);
           if (vault.driveRootFolderId) {
@@ -1509,29 +1570,45 @@ window.addEventListener('DOMContentLoaded', async () => {
           }
           vaultLoadedOnce = true;
           renderAll();
+          if (hasValidDriveToken() && !driveRootFolderId) {
+            await ensureDriveReadyAndRoot().catch(() => {});
+          }
         },
         (err) => {
           showToast(`Firestore sync notice: ${err?.message || 'Unknown error'}`, 'error');
           renderSyncBadge();
         }
       );
+
+      if (shouldAttemptSilentRestore()) {
+        initDriveAuth({ loginHint: user.email || '' }).then(async (diag) => {
+          if (diag.connected) {
+            await ensureDriveReadyAndRoot().catch(() => {});
+            uploadManager.retryAuthPaused();
+            renderDriveUi(getDriveDiagnostics());
+          }
+        });
+      }
+
       await mimiCtrl.loadUserMimiState();
     } else {
       resources = [];
       folders = createDefaultBaseFolders();
       driveRootFolderId = '';
-      disconnectGoogleDrive();
+      // Clear in-memory Drive token when signed out without erasing persisted metadata unless explicitly requested
+      disconnectGoogleDrive({ clearPersistedGrant: false });
       extractedCache.clear();
       await mimiCtrl.loadUserMimiState();
       renderAll();
     }
+    renderDriveUi(getDriveDiagnostics());
   });
 
   // Wire Auth & Explicit Drive Connect Buttons
   document.getElementById('drive-auth-btn')?.addEventListener('click', async () => {
     if (hasValidDriveToken()) {
-      disconnectGoogleDrive();
-      showToast('Disconnected Google Drive (in-memory session cleared).', 'info');
+      disconnectGoogleDrive({ clearPersistedGrant: true });
+      showToast('Disconnected Google Drive (session cleared).', 'info');
     } else {
       await handleConnectOrReconnectDrive();
     }
@@ -1551,7 +1628,8 @@ window.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('auth-btn')?.addEventListener('click', async () => {
     if (currentUser) {
-      disconnectGoogleDrive();
+      disconnectGoogleDrive({ clearPersistedGrant: true });
+      clearDriveAccountHint();
       await signOutUser();
       showToast('Signed out cleanly.', 'info');
     } else {

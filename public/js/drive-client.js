@@ -1,8 +1,12 @@
 import { apiUrl } from './runtime-config.js';
 
 export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+export const DEFAULT_DRIVE_CLIENT_ID = '720853656784-flfs41po6njigil33s7kq3h8ql1q7s8t.apps.googleusercontent.com';
 export const DRIVE_CLIENT_ID_STORAGE_KEY = 'diary75_drive_client_id';
+export const DRIVE_META_STORAGE_KEY = 'diary75_drive_meta';
 export const DIARY75_ROOT_FOLDER_NAME = 'Diary75 Library';
+const TOKEN_REFRESH_BUFFER_MS = 120 * 1000;
+const SILENT_RESTORE_TIMEOUT_MS = 8500;
 
 export class DriveAuthExpiredError extends Error {
   constructor(message = 'Google Drive authorization is missing or has expired. Reconnect Google Drive to continue.') {
@@ -12,16 +16,56 @@ export class DriveAuthExpiredError extends Error {
   }
 }
 
+// Strict in-memory token state (NEVER persisted to localStorage, sessionStorage, Firestore, or GitHub)
 let accessToken = null;
 let tokenExpiresAt = 0;
-let driveAuthState = 'disconnected'; // disconnected | connected | expired
+let driveAuthState = 'disconnected'; // disconnected | restoring | connected | expired | reconnect_required
 let cachedClientId = '';
 let cachedRootFolderId = '';
+let verifiedDriveEmail = '';
 let lastDriveError = '';
 let gisTokenClient = null;
+let gisInitializedClientId = '';
 let pendingAuthResolve = null;
 let pendingAuthReject = null;
+let inflightTokenPromise = null;
+let silentRefreshTimer = null;
 const authListeners = new Set();
+
+function readPersistedDriveMeta() {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return { wasAuthorized: false, grantedOnce: false, rootFolderId: '', accountHint: '' };
+  }
+  try {
+    const raw = window.localStorage.getItem(DRIVE_META_STORAGE_KEY);
+    if (!raw) return { wasAuthorized: false, grantedOnce: false, rootFolderId: '', accountHint: '' };
+    const parsed = JSON.parse(raw);
+    return {
+      wasAuthorized: Boolean(parsed?.wasAuthorized),
+      grantedOnce: Boolean(parsed?.grantedOnce),
+      rootFolderId: typeof parsed?.rootFolderId === 'string' ? parsed.rootFolderId.trim() : '',
+      accountHint: typeof parsed?.accountHint === 'string' ? parsed.accountHint.trim() : '',
+    };
+  } catch {
+    return { wasAuthorized: false, grantedOnce: false, rootFolderId: '', accountHint: '' };
+  }
+}
+
+function writePersistedDriveMeta(patch = {}) {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  const current = readPersistedDriveMeta();
+  const next = {
+    wasAuthorized: patch.wasAuthorized !== undefined ? Boolean(patch.wasAuthorized) : current.wasAuthorized,
+    grantedOnce: patch.grantedOnce !== undefined ? Boolean(patch.grantedOnce) : current.grantedOnce,
+    rootFolderId: patch.rootFolderId !== undefined ? String(patch.rootFolderId || '').trim() : current.rootFolderId,
+    accountHint: patch.accountHint !== undefined ? String(patch.accountHint || '').trim() : current.accountHint,
+  };
+  try {
+    window.localStorage.setItem(DRIVE_META_STORAGE_KEY, JSON.stringify(next));
+  } catch (err) {
+    console.warn('Could not persist non-secret Drive metadata:', err);
+  }
+}
 
 function emitDriveState() {
   const snapshot = getDriveDiagnostics();
@@ -55,7 +99,19 @@ export function setCustomDriveClientId(clientId) {
   }
   cachedClientId = '';
   gisTokenClient = null;
+  gisInitializedClientId = '';
   disconnectGoogleDrive();
+}
+
+export function setDriveAccountHint(email) {
+  const clean = String(email || '').trim();
+  if (clean) {
+    writePersistedDriveMeta({ accountHint: clean });
+  }
+}
+
+export function clearDriveAccountHint() {
+  writePersistedDriveMeta({ accountHint: '' });
 }
 
 export async function resolveDriveClientId() {
@@ -82,6 +138,11 @@ export async function resolveDriveClientId() {
     }
   }
 
+  if (DEFAULT_DRIVE_CLIENT_ID) {
+    cachedClientId = DEFAULT_DRIVE_CLIENT_ID;
+    return cachedClientId;
+  }
+
   try {
     const res = await fetch('./firebase-applet-config.json');
     if (res.ok) {
@@ -98,15 +159,41 @@ export async function resolveDriveClientId() {
   return '';
 }
 
-export function hasValidDriveToken() {
+function clearSilentRefreshTimer() {
+  if (silentRefreshTimer) {
+    clearTimeout(silentRefreshTimer);
+    silentRefreshTimer = null;
+  }
+}
+
+function scheduleSilentRefresh() {
+  clearSilentRefreshTimer();
+  if (typeof window === 'undefined' || !accessToken || !tokenExpiresAt) return;
+  const delayMs = Math.max(15000, tokenExpiresAt - Date.now() - 60000);
+  silentRefreshTimer = setTimeout(() => {
+    trySilentRefresh().catch(() => {
+      // Quietly transitions to reconnect_required if background renewal cannot proceed silently
+    });
+  }, delayMs);
+}
+
+export function hasValidDriveToken({ includeBuffer = false } = {}) {
   if (!accessToken) return false;
-  if (Date.now() >= tokenExpiresAt) {
+  const threshold = includeBuffer ? tokenExpiresAt - 15000 : tokenExpiresAt;
+  if (Date.now() >= threshold) {
     accessToken = null;
-    driveAuthState = 'expired';
-    emitDriveState();
+    if (driveAuthState === 'connected') {
+      driveAuthState = 'expired';
+      emitDriveState();
+    }
     return false;
   }
   return true;
+}
+
+export function shouldAttemptSilentRestore() {
+  const meta = readPersistedDriveMeta();
+  return meta.wasAuthorized && !hasValidDriveToken();
 }
 
 export function getDriveAuthState() {
@@ -116,23 +203,34 @@ export function getDriveAuthState() {
 
 export function getDriveDiagnostics() {
   hasValidDriveToken();
+  const meta = readPersistedDriveMeta();
   return {
     state: driveAuthState,
     connected: driveAuthState === 'connected' && Boolean(accessToken),
+    restoring: driveAuthState === 'restoring',
+    wasAuthorized: meta.wasAuthorized,
+    grantedOnce: meta.grantedOnce,
     expiresAt: tokenExpiresAt,
-    clientId: cachedClientId || getCustomDriveClientId(),
-    rootFolderId: cachedRootFolderId,
+    clientId: cachedClientId || getCustomDriveClientId() || DEFAULT_DRIVE_CLIENT_ID,
+    rootFolderId: cachedRootFolderId || meta.rootFolderId,
+    accountHint: meta.accountHint,
+    verifiedDriveEmail,
     lastError: lastDriveError,
     gisLoaded: Boolean(typeof window !== 'undefined' && window.google?.accounts?.oauth2),
   };
 }
 
 export function setCachedRootFolderId(rootId) {
-  cachedRootFolderId = String(rootId || '').trim();
+  const clean = String(rootId || '').trim();
+  cachedRootFolderId = clean;
+  if (clean) {
+    writePersistedDriveMeta({ rootFolderId: clean });
+  }
   emitDriveState();
 }
 
-export function markDriveTokenExpired(reason = 'Google Drive access token expired. Please reconnect Drive.') {
+export function markDriveTokenExpired(reason = 'Google Drive access token expired. Reconnect Drive to continue.') {
+  clearSilentRefreshTimer();
   accessToken = null;
   tokenExpiresAt = 0;
   driveAuthState = 'expired';
@@ -140,13 +238,22 @@ export function markDriveTokenExpired(reason = 'Google Drive access token expire
   emitDriveState();
 }
 
-export function disconnectGoogleDrive() {
+export function disconnectGoogleDrive({ clearPersistedGrant = true } = {}) {
+  clearSilentRefreshTimer();
   const oldToken = accessToken;
   accessToken = null;
   tokenExpiresAt = 0;
   driveAuthState = 'disconnected';
-  cachedRootFolderId = '';
+  verifiedDriveEmail = '';
   lastDriveError = '';
+  if (clearPersistedGrant) {
+    cachedRootFolderId = '';
+    writePersistedDriveMeta({
+      wasAuthorized: false,
+      grantedOnce: false,
+      rootFolderId: '',
+    });
+  }
   if (oldToken && typeof window !== 'undefined' && window.google?.accounts?.oauth2?.revoke) {
     try {
       window.google.accounts.oauth2.revoke(oldToken, () => {});
@@ -157,7 +264,7 @@ export function disconnectGoogleDrive() {
   emitDriveState();
 }
 
-async function waitForGisLibrary(timeoutMs = 7000) {
+async function waitForGisLibrary(timeoutMs = 8000) {
   if (typeof window === 'undefined') throw new Error('Google Drive OAuth requires a browser context.');
   if (window.google?.accounts?.oauth2) return window.google.accounts.oauth2;
 
@@ -169,86 +276,294 @@ async function waitForGisLibrary(timeoutMs = 7000) {
   throw new Error('Google Identity Services script did not load. Check network access to accounts.google.com.');
 }
 
-export async function connectGoogleDrive({ prompt = 'consent', loginHint = '' } = {}) {
+async function ensureGisTokenClient() {
   const clientId = await resolveDriveClientId();
   if (!clientId) {
     throw new Error('Google Drive OAuth Client ID is not configured.');
   }
-
   const oauth2 = await waitForGisLibrary();
 
-  return new Promise((resolve, reject) => {
-    pendingAuthResolve = resolve;
-    pendingAuthReject = reject;
+  if (!gisTokenClient || gisInitializedClientId !== clientId) {
+    cachedClientId = clientId;
+    gisInitializedClientId = clientId;
+    gisTokenClient = oauth2.initTokenClient({
+      client_id: clientId,
+      scope: DRIVE_FILE_SCOPE,
+      callback: (resp) => {
+        const resFn = pendingAuthResolve;
+        const rejFn = pendingAuthReject;
+        pendingAuthResolve = null;
+        pendingAuthReject = null;
 
-    if (!gisTokenClient || cachedClientId !== clientId) {
-      cachedClientId = clientId;
-      gisTokenClient = oauth2.initTokenClient({
-        client_id: clientId,
-        scope: DRIVE_FILE_SCOPE,
-        callback: (resp) => {
-          const resFn = pendingAuthResolve;
-          const rejFn = pendingAuthReject;
-          pendingAuthResolve = null;
-          pendingAuthReject = null;
-
-          if (!resp || resp.error) {
-            const rawErr = resp?.error_description || resp?.error || 'Google Drive authorization cancelled or failed.';
-            const errMsg = /origin|redirect_uri|idpiframe/i.test(rawErr)
-              ? `${rawErr} Ensure "${window.location.origin}" is listed under Authorized JavaScript origins for your Drive OAuth Client ID (or set one in Settings ⚙️).`
-              : rawErr;
-            lastDriveError = errMsg;
-            if (!accessToken && driveAuthState !== 'expired') {
+        if (!resp || resp.error) {
+          const rawErr = resp?.error_description || resp?.error || 'Google Drive authorization cancelled or failed.';
+          const errMsg = /origin|redirect_uri|idpiframe/i.test(rawErr)
+            ? `${rawErr} Ensure "${window.location.origin}" is listed under Authorized JavaScript origins for your Drive OAuth Client ID (or update it in Settings ⚙️).`
+            : rawErr;
+          lastDriveError = errMsg;
+          const meta = readPersistedDriveMeta();
+          if (!accessToken) {
+            if (/interaction_required|consent_required|login_required|access_denied|popup/i.test(rawErr) || meta.wasAuthorized) {
+              driveAuthState = meta.wasAuthorized ? 'reconnect_required' : 'disconnected';
+            } else if (driveAuthState !== 'expired') {
               driveAuthState = 'disconnected';
             }
-            emitDriveState();
-            rejFn?.(new Error(errMsg));
-            return;
           }
-
-          accessToken = resp.access_token;
-          const expiresSec = Math.max(Number(resp.expires_in) || 3600, 120);
-          tokenExpiresAt = Date.now() + (expiresSec - 60) * 1000;
-          driveAuthState = 'connected';
-          lastDriveError = '';
           emitDriveState();
-          resFn?.(getDriveDiagnostics());
-        },
-        error_callback: (err) => {
-          const rejFn = pendingAuthReject;
-          pendingAuthResolve = null;
-          pendingAuthReject = null;
-          const rawMsg = err?.message || err?.type || 'Google Drive popup failed or was blocked.';
-          const msg = /origin|popup_failed/i.test(rawMsg)
-            ? `${rawMsg} Verify popup permissions and that "${window.location.origin}" is an Authorized JavaScript origin for the Drive OAuth Client ID.`
-            : rawMsg;
-          lastDriveError = msg;
-          emitDriveState();
-          rejFn?.(new Error(msg));
-        },
-      });
-    }
+          const errObj = new Error(errMsg);
+          errObj.oauthError = resp?.error || '';
+          rejFn?.(errObj);
+          return;
+        }
 
-    try {
-      const requestOpts = { prompt };
-      if (loginHint) requestOpts.hint = loginHint;
-      gisTokenClient.requestAccessToken(requestOpts);
-    } catch (err) {
-      pendingAuthResolve = null;
-      pendingAuthReject = null;
-      lastDriveError = err?.message || 'Could not open Google Drive authorization prompt.';
-      emitDriveState();
-      reject(err);
-    }
+        accessToken = resp.access_token;
+        const expiresSec = Math.max(Number(resp.expires_in) || 3600, 120);
+        tokenExpiresAt = Date.now() + Math.max(expiresSec * 1000 - TOKEN_REFRESH_BUFFER_MS, 60000);
+        driveAuthState = 'connected';
+        lastDriveError = '';
+        writePersistedDriveMeta({ wasAuthorized: true, grantedOnce: true });
+        scheduleSilentRefresh();
+        emitDriveState();
+        resFn?.(getDriveDiagnostics());
+      },
+      error_callback: (err) => {
+        const rejFn = pendingAuthReject;
+        pendingAuthResolve = null;
+        pendingAuthReject = null;
+        const rawMsg = err?.message || err?.type || 'Google Drive authorization popup failed or was blocked.';
+        const msg = /origin|popup_failed/i.test(rawMsg)
+          ? `${rawMsg} Verify popup permissions and that "${window.location.origin}" is an Authorized JavaScript origin for the Drive OAuth Client ID.`
+          : rawMsg;
+        lastDriveError = msg;
+        const meta = readPersistedDriveMeta();
+        if (!accessToken) {
+          driveAuthState = meta.wasAuthorized ? 'reconnect_required' : 'disconnected';
+        }
+        emitDriveState();
+        const errObj = new Error(msg);
+        errObj.oauthError = err?.type || '';
+        rejFn?.(errObj);
+      },
+    });
+  }
+
+  return gisTokenClient;
+}
+
+function requestGisAccessToken({ prompt = '', loginHint = '', timeoutMs = 0 } = {}) {
+  if (inflightTokenPromise) {
+    return inflightTokenPromise;
+  }
+
+  inflightTokenPromise = (async () => {
+    const tokenClient = await ensureGisTokenClient();
+    const meta = readPersistedDriveMeta();
+    const hint = String(loginHint || meta.accountHint || '').trim();
+
+    return await new Promise((resolve, reject) => {
+      let timer = null;
+      const finishResolve = (val) => {
+        if (timer) clearTimeout(timer);
+        resolve(val);
+      };
+      const finishReject = (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      };
+
+      pendingAuthResolve = finishResolve;
+      pendingAuthReject = finishReject;
+
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (pendingAuthReject === finishReject) {
+            pendingAuthResolve = null;
+            pendingAuthReject = null;
+            lastDriveError = 'Silent Google Drive session check timed out. Click Reconnect Drive to authorize.';
+            if (!accessToken) {
+              driveAuthState = meta.wasAuthorized ? 'reconnect_required' : 'disconnected';
+            }
+            emitDriveState();
+            const err = new Error(lastDriveError);
+            err.oauthError = 'timeout';
+            reject(err);
+          }
+        }, timeoutMs);
+      }
+
+      try {
+        const requestOpts = { prompt };
+        if (hint) requestOpts.hint = hint;
+        tokenClient.requestAccessToken(requestOpts);
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        pendingAuthResolve = null;
+        pendingAuthReject = null;
+        lastDriveError = err?.message || 'Could not start Google Drive authorization.';
+        if (!accessToken) {
+          driveAuthState = meta.wasAuthorized ? 'reconnect_required' : 'disconnected';
+        }
+        emitDriveState();
+        reject(err);
+      }
+    });
+  })().finally(() => {
+    inflightTokenPromise = null;
   });
+
+  return inflightTokenPromise;
+}
+
+export async function verifyDriveConnection() {
+  const token = accessToken;
+  if (!token) throw new DriveAuthExpiredError();
+
+  const res = await fetch('https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress)', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 401) {
+    markDriveTokenExpired('Google Drive returned HTTP 401 while verifying session.');
+    throw new DriveAuthExpiredError();
+  }
+  if (!res.ok) {
+    throw new Error(await parseDriveError(res, 'Could not verify Google Drive API access'));
+  }
+  const data = await res.json();
+  verifiedDriveEmail = data?.user?.emailAddress || '';
+  if (verifiedDriveEmail) {
+    writePersistedDriveMeta({ accountHint: verifiedDriveEmail });
+  }
+  emitDriveState();
+  return data;
+}
+
+export async function initDriveAuth({ loginHint = '' } = {}) {
+  const meta = readPersistedDriveMeta();
+  if (meta.rootFolderId && !cachedRootFolderId) {
+    cachedRootFolderId = meta.rootFolderId;
+  }
+  if (loginHint) {
+    setDriveAccountHint(loginHint);
+  }
+  await resolveDriveClientId().catch(() => '');
+  try {
+    await ensureGisTokenClient();
+  } catch (err) {
+    console.warn('GIS pre-initialization notice:', err?.message || err);
+    emitDriveState();
+    return getDriveDiagnostics();
+  }
+
+  if (meta.wasAuthorized && !hasValidDriveToken()) {
+    return await trySilentRefresh({ loginHint }).catch(() => getDriveDiagnostics());
+  }
+
+  emitDriveState();
+  return getDriveDiagnostics();
+}
+
+export async function trySilentRefresh({ loginHint = '' } = {}) {
+  const meta = readPersistedDriveMeta();
+  if (!meta.wasAuthorized) {
+    throw new DriveAuthExpiredError('Google Drive is not connected yet.');
+  }
+
+  if (hasValidDriveToken()) {
+    return getDriveDiagnostics();
+  }
+
+  driveAuthState = 'restoring';
+  lastDriveError = '';
+  emitDriveState();
+
+  try {
+    await requestGisAccessToken({
+      prompt: 'none',
+      loginHint: loginHint || meta.accountHint,
+      timeoutMs: SILENT_RESTORE_TIMEOUT_MS,
+    });
+    await verifyDriveConnection();
+    return getDriveDiagnostics();
+  } catch (err) {
+    if (!accessToken) {
+      driveAuthState = 'reconnect_required';
+      lastDriveError = err?.message || 'Google Drive requires quick user confirmation to issue a fresh token.';
+      emitDriveState();
+    }
+    throw new DriveAuthExpiredError(lastDriveError);
+  }
+}
+
+export async function connectGoogleDrive({ prompt = null, loginHint = '' } = {}) {
+  const meta = readPersistedDriveMeta();
+  if (loginHint) {
+    setDriveAccountHint(loginHint);
+  }
+  // Avoid unnecessary consent prompts when the user has already granted drive.file
+  const chosenPrompt = prompt !== null ? prompt : (meta.grantedOnce ? '' : 'consent');
+
+  try {
+    await requestGisAccessToken({
+      prompt: chosenPrompt,
+      loginHint: loginHint || meta.accountHint,
+    });
+  } catch (err) {
+    // If silent/empty prompt indicated consent is needed, retry once with consent
+    if (chosenPrompt === '' && /consent_required/i.test(`${err?.oauthError || ''} ${err?.message || ''}`)) {
+      await requestGisAccessToken({
+        prompt: 'consent',
+        loginHint: loginHint || meta.accountHint,
+      });
+    } else {
+      throw err;
+    }
+  }
+
+  await verifyDriveConnection();
+  return getDriveDiagnostics();
+}
+
+export async function ensureValidDriveToken({ allowSilentRefresh = true, loginHint = '' } = {}) {
+  if (hasValidDriveToken()) {
+    return accessToken;
+  }
+
+  const meta = readPersistedDriveMeta();
+  if (allowSilentRefresh && (meta.wasAuthorized || inflightTokenPromise)) {
+    if (inflightTokenPromise) {
+      try {
+        await inflightTokenPromise;
+        if (hasValidDriveToken()) return accessToken;
+      } catch {
+        // Fall through to throw DriveAuthExpiredError
+      }
+    } else if (driveAuthState !== 'reconnect_required') {
+      try {
+        await trySilentRefresh({ loginHint });
+        if (hasValidDriveToken()) return accessToken;
+      } catch {
+        // State is already transitioned to reconnect_required
+      }
+    }
+  }
+
+  throw new DriveAuthExpiredError(
+    driveAuthState === 'reconnect_required'
+      ? 'Google Drive needs a quick click on "Reconnect Drive" to refresh your session.'
+      : driveAuthState === 'expired'
+        ? 'Your Google Drive authorization expired. Click "Reconnect Drive" to continue.'
+        : 'Connect Google Drive before uploading, downloading, or previewing Drive files.'
+  );
 }
 
 export function getValidDriveToken() {
   if (!hasValidDriveToken()) {
     throw new DriveAuthExpiredError(
-      driveAuthState === 'expired'
-        ? 'Your Google Drive authorization expired. Click "Reconnect Drive" to continue.'
-        : 'Connect Google Drive before uploading, downloading, or previewing Drive files.'
+      driveAuthState === 'reconnect_required'
+        ? 'Google Drive needs a quick click on "Reconnect Drive" to refresh your session.'
+        : driveAuthState === 'expired'
+          ? 'Your Google Drive authorization expired. Click "Reconnect Drive" to continue.'
+          : 'Connect Google Drive before uploading, downloading, or previewing Drive files.'
     );
   }
   return accessToken;
@@ -259,14 +574,28 @@ function escapeDriveQueryValue(val = '') {
 }
 
 export async function driveFetch(url, options = {}) {
-  const token = getValidDriveToken();
+  const token = await ensureValidDriveToken({ allowSilentRefresh: true });
   const headers = new Headers(options.headers || {});
   headers.set('Authorization', `Bearer ${token}`);
 
-  const res = await fetch(url, { ...options, headers });
+  let res = await fetch(url, { ...options, headers });
   if (res.status === 401) {
-    markDriveTokenExpired('Google Drive returned HTTP 401 Unauthorized. Please reconnect Drive.');
-    throw new DriveAuthExpiredError('Google Drive authorization expired (HTTP 401). Please reconnect Drive.');
+    markDriveTokenExpired('Google Drive returned HTTP 401 Unauthorized. Attempting silent refresh...');
+    const meta = readPersistedDriveMeta();
+    if (meta.wasAuthorized) {
+      try {
+        await trySilentRefresh();
+        const refreshedToken = getValidDriveToken();
+        headers.set('Authorization', `Bearer ${refreshedToken}`);
+        res = await fetch(url, { ...options, headers });
+        if (res.status !== 401) return res;
+      } catch {
+        // Fall through to reconnect_required
+      }
+    }
+    driveAuthState = meta.wasAuthorized ? 'reconnect_required' : 'expired';
+    emitDriveState();
+    throw new DriveAuthExpiredError('Google Drive authorization expired (HTTP 401). Please click Reconnect Drive.');
   }
   return res;
 }
@@ -328,15 +657,15 @@ export async function createDriveFolder({ name, parentDriveId = null, appPropert
 }
 
 export async function ensureDiary75RootFolder(existingRootId = '') {
-  const candidateId = cachedRootFolderId || existingRootId;
+  const meta = readPersistedDriveMeta();
+  const candidateId = cachedRootFolderId || existingRootId || meta.rootFolderId;
   if (candidateId) {
     const existing = await verifyDriveFolderExists(candidateId).catch((err) => {
       if (err instanceof DriveAuthExpiredError) throw err;
       return null;
     });
     if (existing) {
-      cachedRootFolderId = existing.id;
-      emitDriveState();
+      setCachedRootFolderId(existing.id);
       return existing.id;
     }
   }
@@ -346,9 +675,8 @@ export async function ensureDiary75RootFolder(existingRootId = '') {
     'files(id,name)'
   );
   if (byAppProp.length > 0) {
-    cachedRootFolderId = byAppProp[0].id;
-    emitDriveState();
-    return cachedRootFolderId;
+    setCachedRootFolderId(byAppProp[0].id);
+    return byAppProp[0].id;
   }
 
   const byName = await findDriveFileByQuery(
@@ -356,17 +684,15 @@ export async function ensureDiary75RootFolder(existingRootId = '') {
     'files(id,name)'
   );
   if (byName.length > 0) {
-    cachedRootFolderId = byName[0].id;
-    emitDriveState();
-    return cachedRootFolderId;
+    setCachedRootFolderId(byName[0].id);
+    return byName[0].id;
   }
 
   const created = await createDriveFolder({
     name: DIARY75_ROOT_FOLDER_NAME,
     appProperties: { diary75Role: 'root' },
   });
-  cachedRootFolderId = created.id;
-  emitDriveState();
+  setCachedRootFolderId(created.id);
   return created.id;
 }
 
@@ -480,7 +806,7 @@ export function uploadFileToDriveResumable({ file, fileName, mimeType, parentDri
   let cancelled = false;
 
   const promise = (async () => {
-    const token = getValidDriveToken();
+    const token = await ensureValidDriveToken({ allowSilentRefresh: true });
 
     // Prevent duplicate Drive files when retrying a previously created resourceId
     if (resourceId) {
@@ -546,14 +872,13 @@ export function uploadFileToDriveResumable({ file, fileName, mimeType, parentDri
       throw cancelErr;
     }
 
+    const activeToken = getValidDriveToken();
     return await new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       activeXhr = xhr;
       xhr.open('PUT', sessionUri, true);
       xhr.setRequestHeader('Content-Type', contentType);
-      // Note: Do not override Authorization on sessionUri if unnecessary; sessionUri embeds upload_id,
-      // though Drive also accepts Bearer token safely when valid.
-      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.setRequestHeader('Authorization', `Bearer ${activeToken}`);
 
       xhr.upload.onprogress = (evt) => {
         if (evt.lengthComputable && evt.total > 0) {
