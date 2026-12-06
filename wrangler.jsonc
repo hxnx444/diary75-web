@@ -1,0 +1,30 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "diary75-mimi-worker",
+  "main": "src/worker.js",
+  "compatibility_date": "2025-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "GEMINI_MODEL": "gemini-2.5-flash",
+    "FIREBASE_PROJECT_ID": "gen-lang-client-0165446574",
+    "ALLOWED_USER_EMAIL": "hanawaeltag12@gmail.com",
+    "ALLOWED_ORIGIN": "https://hxnx444.github.io",
+    "MIMI_RATE_LIMIT_PER_MIN": "25",
+    "EXTRACT_RATE_LIMIT_PER_MIN": "30",
+    "IP_RATE_LIMIT_PER_MIN": "60"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "RATE_LIMITER",
+        "class_name": "RateLimiterDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RateLimiterDO"]
+    }
+  ]
+}

@@ -1383,7 +1383,7 @@ async function openDiagnosticsModal() {
     ['Google Authentication', currentUser ? `Signed in as ${currentUser.email}` : (diagnostics.authError || 'Not signed in'), Boolean(currentUser)],
     ['Vault Real-Time Sync', diagnostics.vaultSyncError || diagnostics.vaultSyncStatus, diagnostics.vaultSyncStatus === 'connected'],
     ['Google Drive Storage (drive.file)', driveSummary, driveDiag.connected],
-    ['Mimi Gemini Runtime', mimiStat.configured ? `Active (${mimiStat.model})` : (mimiStat.reason === 'STATIC_HOSTING' ? 'Static mode (connect Node.js backend URL below)' : 'GEMINI_API_KEY missing on backend'), mimiStat.configured],
+    ['Mimi Gemini Runtime', mimiStat.configured ? `Active (${mimiStat.model}${mimiStat.runtime ? ` • ${mimiStat.runtime}` : ''})` : (mimiStat.reason === 'STATIC_HOSTING' ? 'Static mode (connect Cloudflare Worker / Node.js backend URL below)' : 'GEMINI_API_KEY missing on backend'), mimiStat.configured],
     ['Firebase App Check', diagnostics.appCheckInitialized ? 'Configured' : 'Optional (FIREBASE_APP_CHECK_SITE_KEY not set)', diagnostics.appCheckInitialized],
   ];
 
@@ -1419,13 +1419,13 @@ async function openDiagnosticsModal() {
   const backendConfigHtml = `
     <div class="pixel-card" style="background:var(--cream); margin-top:6px;">
       <div style="font-family:var(--font-accent); font-size:10px; color:var(--deep-cherry); margin-bottom:4px;">
-        SEPARATE NODE.JS BACKEND URL (${isGitHubPages() ? 'GITHUB PAGES STATIC MODE' : 'OPTIONAL OVERRIDE'})
+        MIMI BACKEND URL (${isGitHubPages() ? 'GITHUB PAGES STATIC MODE' : 'OPTIONAL OVERRIDE'})
       </div>
       <div style="font-size:11.5px; color:var(--ink-secondary); margin-bottom:6px;">
-        GitHub Pages serves static files only. Drive uploads/downloads and document text extraction work directly in the browser; to enable Mimi AI chat from GitHub Pages, host <code>server.js</code> and enter its URL here (never enter API keys in the browser).
+        GitHub Pages serves static files only. Drive uploads/downloads and document text extraction work directly in the browser; to enable Mimi AI chat from GitHub Pages, deploy the Cloudflare Worker (or Node.js <code>server.js</code>) and enter its URL here (never enter API keys in the browser).
       </div>
       <div style="display:flex; gap:6px; flex-wrap:wrap;">
-        <input type="url" id="diag-backend-url" class="pixel-input" style="flex:1; min-width:200px;" placeholder="https://your-diary75-backend.onrender.com" value="${escapeHtml(backendBase || '')}">
+        <input type="url" id="diag-backend-url" class="pixel-input" style="flex:1; min-width:200px;" placeholder="https://diary75-mimi-worker.<subdomain>.workers.dev" value="${escapeHtml(backendBase || '')}">
         <button class="pixel-btn pixel-btn-pink" id="diag-save-backend-btn">SAVE &amp; TEST</button>
       </div>
     </div>

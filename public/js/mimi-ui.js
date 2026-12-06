@@ -88,9 +88,9 @@ export function createMimiController({
           },
           {
             id: 'node_backend',
-            label: 'Node.js Backend Required for Mimi Gemini AI',
+            label: 'Mimi AI Backend Required (Cloudflare Worker or Node.js)',
             ok: false,
-            detail: 'GitHub Pages cannot execute server.js or protect GEMINI_API_KEY. Host server.js on a free Node host (e.g. Render/Railway/Fly) with GEMINI_API_KEY, then enter its URL in Settings (⚙️).',
+            detail: 'GitHub Pages cannot run server-side code or protect GEMINI_API_KEY. Deploy the Cloudflare Worker (or Node.js server.js) with GEMINI_API_KEY, then enter its URL in Settings (⚙️).',
           },
         ],
       };
