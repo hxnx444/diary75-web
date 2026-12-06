@@ -15,6 +15,7 @@ import {
   onSnapshot,
   setDoc,
   deleteDoc,
+  runTransaction,
   query,
   orderBy,
   limit,
@@ -35,6 +36,25 @@ import {
 } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-app-check.js';
 import { apiUrl } from './runtime-config.js';
 import { downloadDriveBlob } from './drive-client.js';
+import {
+  isWebDownloadUrl,
+  isAndroidLocalUri,
+  inferStorageProvider,
+  hasCloudBinary,
+  isResourceUploadFailedOrMissingBinary,
+  toAndroidCompatibleResource,
+  parseVaultPayloadJson,
+  runVaultDeltaTransaction,
+} from './vault-sync.js';
+
+export {
+  isWebDownloadUrl,
+  isAndroidLocalUri,
+  inferStorageProvider,
+  hasCloudBinary,
+  isResourceUploadFailedOrMissingBinary,
+  toAndroidCompatibleResource,
+};
 
 // Existing Diary75 Firebase public web SDK configuration (overridable via /api/firebase-config)
 const DEFAULT_FIREBASE_CONFIG = {
@@ -57,6 +77,8 @@ let vaultUnsub = null;
 let lastCloudPayload = {};
 let lastCloudSummary = {};
 let lastVaultUpdatedMs = 0;
+let vaultInitializedForUid = null;
+let vaultHasParseError = false;
 
 export const diagnostics = {
   firebaseInitialized: false,
@@ -69,49 +91,6 @@ export const diagnostics = {
   vaultSyncError: '',
   subcollectionWarnings: [],
 };
-
-export function isWebDownloadUrl(url) {
-  return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
-}
-
-export function isAndroidLocalUri(url) {
-  return typeof url === 'string' && /^(content|file):\/\//i.test(url.trim());
-}
-
-export function inferStorageProvider(resource = {}) {
-  if (resource.storageProvider && ['google_drive', 'firebase_storage', 'url', 'android_local', 'none'].includes(resource.storageProvider)) {
-    return resource.storageProvider;
-  }
-  if (resource.driveFileId) return 'google_drive';
-  if (resource.storagePath) return 'firebase_storage';
-  if (isWebDownloadUrl(resource.urlOrUri)) return 'url';
-  if (isAndroidLocalUri(resource.urlOrUri)) return 'android_local';
-  return 'none';
-}
-
-export function hasCloudBinary(resource = {}) {
-  if (resource.uploadStatus === 'failed' && !resource.driveFileId && !isWebDownloadUrl(resource.urlOrUri)) {
-    return false;
-  }
-  return Boolean(
-    resource.driveFileId ||
-      resource.storagePath ||
-      isWebDownloadUrl(resource.urlOrUri) ||
-      resource.resourceType === 'Note'
-  );
-}
-
-export function isResourceUploadFailedOrMissingBinary(resource = {}) {
-  if (resource.uploadStatus === 'failed' && !resource.driveFileId) return true;
-  const type = resource.resourceType || '';
-  if (type === 'Note' || type === 'Link') return false;
-  return Boolean(
-    !resource.driveFileId &&
-      !resource.storagePath &&
-      !isWebDownloadUrl(resource.urlOrUri) &&
-      !isAndroidLocalUri(resource.urlOrUri)
-  );
-}
 
 export async function initFirebase() {
   let config = DEFAULT_FIREBASE_CONFIG;
@@ -177,12 +156,19 @@ export function subscribeAuth(callback) {
   return onAuthStateChanged(auth, (user) => {
     currentUser = user;
     diagnostics.authStatus = user ? 'signed_in' : 'signed_out';
-    if (!user && vaultUnsub) {
-      vaultUnsub();
-      vaultUnsub = null;
+    if (!user) {
+      if (vaultUnsub) {
+        vaultUnsub();
+        vaultUnsub = null;
+      }
       lastCloudPayload = {};
       lastCloudSummary = {};
       lastVaultUpdatedMs = 0;
+      vaultInitializedForUid = null;
+      vaultHasParseError = false;
+    } else if (vaultInitializedForUid && vaultInitializedForUid !== user.uid) {
+      vaultInitializedForUid = null;
+      vaultHasParseError = false;
     }
     callback(user);
   });
@@ -217,81 +203,56 @@ export async function getFirebaseIdToken(forceRefresh = false) {
   }
 }
 
-// Convert web resource to Android-compatible ResourceItemEntity shape while preserving unknown Android fields & Drive metadata
-export function toAndroidCompatibleResource(r) {
-  const tagsArr = Array.isArray(r.tags)
-    ? r.tags
-    : String(r.tagsCsv || '')
-        .split(',')
-        .map((t) => t.trim())
-        .filter(Boolean);
-
-  const inferredProvider = inferStorageProvider(r);
-
-  return {
-    ...r,
-    id: r.id,
-    title: r.title || r.fileName || 'Untitled Resource',
-    resourceType: r.resourceType || 'Document',
-    category: r.category || r.folderName || 'General',
-    folderName: r.folderName || 'General',
-    folderId: r.folderId || 'folder_general',
-    tagsCsv: tagsArr.join(','),
-    tags: tagsArr,
-    urlOrUri: r.urlOrUri || '',
-    summaryNotes: r.summaryNotes || '',
-    allowMimiAccess: r.allowMimiAccess !== false,
-    isFavorite: Boolean(r.isFavorite),
-    createdAt: Number(r.createdAt) || Date.now(),
-    updatedAt: Number(r.updatedAt) || Number(r.createdAt) || Date.now(),
-    storageProvider: inferredProvider,
-    storagePath: r.storagePath || '',
-    driveFileId: r.driveFileId || '',
-    driveFolderId: r.driveFolderId || '',
-    driveWebViewLink: r.driveWebViewLink || '',
-    fileName: r.fileName || '',
-    mimeType: r.mimeType || '',
-    fileExtension: r.fileExtension || '',
-    sizeBytes: Number(r.sizeBytes) || 0,
-    uploadStatus: r.uploadStatus || 'completed',
-    extractionStatus: r.extractionStatus || 'none',
-    extractionError: r.extractionError || '',
-  };
-}
-
 export function subscribeDiaryVault(uid, onVaultUpdate, onVaultError) {
   if (!db || !uid) return () => {};
   if (vaultUnsub) vaultUnsub();
 
   const vaultRef = doc(db, 'users', uid, 'sync', 'diary_vault');
   diagnostics.vaultSyncStatus = 'syncing';
+  vaultInitializedForUid = null;
+  vaultHasParseError = false;
 
   vaultUnsub = onSnapshot(
     vaultRef,
     (snap) => {
-      diagnostics.vaultSyncStatus = 'connected';
-      diagnostics.vaultSyncError = '';
-
       if (!snap.exists()) {
-        onVaultUpdate({ resources: [], folders: null, driveRootFolderId: '', rawPayload: {} });
+        if (!snap.metadata?.fromCache) {
+          vaultInitializedForUid = uid;
+          vaultHasParseError = false;
+          diagnostics.vaultSyncStatus = 'connected';
+          diagnostics.vaultSyncError = '';
+          onVaultUpdate({
+            resources: [],
+            folders: null,
+            driveRootFolderId: '',
+            rawPayload: {},
+            fromCache: false,
+          });
+        }
         return;
       }
 
       const data = snap.data() || {};
+      let parsed = {};
+      try {
+        parsed = parseVaultPayloadJson(data.payloadJson);
+      } catch (err) {
+        console.error('Failed to parse diary_vault payloadJson:', err);
+        vaultHasParseError = true;
+        diagnostics.vaultSyncStatus = 'error';
+        diagnostics.vaultSyncError = err?.message || 'Could not parse diary_vault JSON payload.';
+        onVaultError?.(err);
+        return;
+      }
+
+      vaultHasParseError = false;
+      vaultInitializedForUid = uid;
+      diagnostics.vaultSyncStatus = 'connected';
+      diagnostics.vaultSyncError = '';
+
       lastCloudSummary = data.summary && typeof data.summary === 'object' ? data.summary : {};
       lastVaultUpdatedMs = Number(data.lastUpdatedEpochMs) || 0;
-
-      let parsed = {};
-      if (data.payloadJson) {
-        try {
-          parsed = JSON.parse(data.payloadJson);
-        } catch (err) {
-          console.error('Failed to parse diary_vault payloadJson:', err);
-          onVaultError?.(new Error('Could not parse diary_vault JSON payload.'));
-          return;
-        }
-      }
-      lastCloudPayload = parsed && typeof parsed === 'object' ? parsed : {};
+      lastCloudPayload = parsed;
 
       const rawResources = Array.isArray(parsed.resources) ? parsed.resources : [];
       const dedupedMap = new Map();
@@ -310,6 +271,7 @@ export function subscribeDiaryVault(uid, onVaultUpdate, onVaultError) {
         folders,
         driveRootFolderId: parsed.driveRootFolderId || '',
         rawPayload: lastCloudPayload,
+        fromCache: Boolean(snap.metadata?.fromCache),
       });
     },
     (err) => {
@@ -322,38 +284,54 @@ export function subscribeDiaryVault(uid, onVaultUpdate, onVaultError) {
   return vaultUnsub;
 }
 
+export async function commitVaultDelta(uid, deltaOps = {}) {
+  if (!db || !uid) throw new Error('Sign in with Google to save to Firestore.');
+  if (vaultHasParseError) {
+    throw new Error('Cloud diary_vault payload could not be parsed; write aborted to protect existing data.');
+  }
+
+  const vaultRef = doc(db, 'users', uid, 'sync', 'diary_vault');
+  const nowMs = Date.now();
+
+  const txResult = await runTransaction(db, async (tx) => {
+    return await runVaultDeltaTransaction({
+      uid,
+      nowMs,
+      deltaOps,
+      getSnapshot: async () => {
+        const snap = await tx.get(vaultRef);
+        return {
+          exists: snap.exists(),
+          data: snap.exists() ? snap.data() || {} : {},
+        };
+      },
+      writeSnapshot: async (vaultDoc) => {
+        tx.set(vaultRef, vaultDoc, { merge: true });
+      },
+    });
+  });
+
+  if (!txResult.skipped) {
+    lastCloudPayload = txResult.fullPayload;
+    lastCloudSummary = txResult.vaultDoc.summary;
+    lastVaultUpdatedMs = txResult.vaultDoc.lastUpdatedEpochMs;
+    vaultInitializedForUid = uid;
+  }
+
+  return txResult;
+}
+
 export async function saveDiaryVault(uid, resources, folders, extraMeta = {}) {
   if (!db || !uid) throw new Error('Sign in with Google to save to Firestore.');
-
-  const cleanResources = resources.map(toAndroidCompatibleResource);
-  const fullPayload = {
-    ...lastCloudPayload,
-    app: lastCloudPayload.app || 'Diary75',
-    schemaVersion: Math.max(Number(lastCloudPayload.schemaVersion) || 5, 5),
-    exportedAt: Date.now(),
-    driveRootFolderId: extraMeta.driveRootFolderId || lastCloudPayload.driveRootFolderId || '',
-    resources: cleanResources,
-    folders: Array.isArray(folders) ? folders : lastCloudPayload.folders || [],
-  };
-
-  const now = Date.now();
-  const vaultDoc = {
-    userId: uid,
-    lastUpdatedEpochMs: now,
-    payloadJson: JSON.stringify(fullPayload),
-    serverTime: new Date(now).toISOString(),
-    summary: {
-      ...lastCloudSummary,
-      resources: cleanResources.length,
-      folders: fullPayload.folders.length,
-    },
-  };
-
-  lastCloudPayload = fullPayload;
-  lastCloudSummary = vaultDoc.summary;
-  lastVaultUpdatedMs = now;
-
-  await setDoc(doc(db, 'users', uid, 'sync', 'diary_vault'), vaultDoc, { merge: true });
+  if (vaultInitializedForUid !== uid) {
+    throw new Error('Waiting for initial cloud vault snapshot before syncing.');
+  }
+  return await commitVaultDelta(uid, {
+    replaceAllResources: Array.isArray(resources) ? resources : [],
+    replaceAllFolders: Array.isArray(folders) ? folders : undefined,
+    driveRootFolderId: extraMeta.driveRootFolderId || '',
+    allowEmptyOverwrite: Boolean(extraMeta.allowEmptyOverwrite),
+  });
 }
 
 function recordSubcollectionWarning(path, err) {

@@ -4,7 +4,7 @@ import {
   signInWithGoogle,
   signOutUser,
   subscribeDiaryVault,
-  saveDiaryVault,
+  commitVaultDelta,
   upsertResourceRecord,
   deleteResourceRecord,
   deleteStorageFile,
@@ -87,6 +87,84 @@ let driveBannerDismissed = false;
 let failedBannerDismissed = false;
 let pendingSingleRepairResourceId = null;
 
+const pendingVaultDeltas = {
+  upsertResources: new Map(),
+  deleteResourceIds: new Set(),
+  upsertFolders: new Map(),
+  deleteFolderIds: new Set(),
+  driveRootFolderId: '',
+  deleteRequestedAt: 0,
+};
+
+function clearPendingVaultDeltas() {
+  if (cloudSaveTimer) {
+    clearTimeout(cloudSaveTimer);
+    cloudSaveTimer = null;
+  }
+  pendingVaultDeltas.upsertResources.clear();
+  pendingVaultDeltas.deleteResourceIds.clear();
+  pendingVaultDeltas.upsertFolders.clear();
+  pendingVaultDeltas.deleteFolderIds.clear();
+  pendingVaultDeltas.driveRootFolderId = '';
+  pendingVaultDeltas.deleteRequestedAt = 0;
+}
+
+function queueVaultDeltas(deltaOps = {}) {
+  if (Array.isArray(deltaOps.upsertResources)) {
+    for (const r of deltaOps.upsertResources) {
+      if (!r?.id) continue;
+      pendingVaultDeltas.deleteResourceIds.delete(r.id);
+      pendingVaultDeltas.upsertResources.set(r.id, r);
+    }
+  }
+  if (Array.isArray(deltaOps.deleteResourceIds)) {
+    const reqTs = Number(deltaOps.deleteRequestedAt) || Date.now();
+    pendingVaultDeltas.deleteRequestedAt = Math.max(pendingVaultDeltas.deleteRequestedAt, reqTs);
+    for (const id of deltaOps.deleteResourceIds) {
+      if (!id) continue;
+      pendingVaultDeltas.upsertResources.delete(id);
+      pendingVaultDeltas.deleteResourceIds.add(id);
+    }
+  }
+  if (Array.isArray(deltaOps.upsertFolders)) {
+    for (const f of deltaOps.upsertFolders) {
+      if (!f?.id) continue;
+      pendingVaultDeltas.deleteFolderIds.delete(f.id);
+      pendingVaultDeltas.upsertFolders.set(f.id, f);
+    }
+  }
+  if (Array.isArray(deltaOps.deleteFolderIds)) {
+    const reqTs = Number(deltaOps.deleteRequestedAt) || Date.now();
+    pendingVaultDeltas.deleteRequestedAt = Math.max(pendingVaultDeltas.deleteRequestedAt, reqTs);
+    for (const fId of deltaOps.deleteFolderIds) {
+      if (!fId || fId === 'folder_general') continue;
+      pendingVaultDeltas.upsertFolders.delete(fId);
+      pendingVaultDeltas.deleteFolderIds.add(fId);
+    }
+  }
+  if (deltaOps.driveRootFolderId) {
+    pendingVaultDeltas.driveRootFolderId = deltaOps.driveRootFolderId;
+  }
+}
+
+function drainVaultDeltas() {
+  const payload = {
+    upsertResources: Array.from(pendingVaultDeltas.upsertResources.values()),
+    deleteResourceIds: Array.from(pendingVaultDeltas.deleteResourceIds),
+    upsertFolders: Array.from(pendingVaultDeltas.upsertFolders.values()),
+    deleteFolderIds: Array.from(pendingVaultDeltas.deleteFolderIds),
+    driveRootFolderId: pendingVaultDeltas.driveRootFolderId || driveRootFolderId || '',
+    deleteRequestedAt: pendingVaultDeltas.deleteRequestedAt,
+  };
+  pendingVaultDeltas.upsertResources.clear();
+  pendingVaultDeltas.deleteResourceIds.clear();
+  pendingVaultDeltas.upsertFolders.clear();
+  pendingVaultDeltas.deleteFolderIds.clear();
+  pendingVaultDeltas.driveRootFolderId = '';
+  pendingVaultDeltas.deleteRequestedAt = 0;
+  return payload;
+}
+
 // Toast Helper
 function showToast(message, type = 'info') {
   const stack = document.getElementById('toast-stack');
@@ -162,28 +240,44 @@ function getActiveFolderObject() {
   return folders.find((f) => f.id === 'folder_general') || folders[0];
 }
 
-function scheduleVaultSync() {
+function scheduleVaultSync(deltaOps = {}) {
   if (!currentUser) return;
+  queueVaultDeltas(deltaOps);
+  if (!vaultLoadedOnce) return;
+  const syncUid = currentUser.uid;
   if (cloudSaveTimer) clearTimeout(cloudSaveTimer);
   cloudSaveTimer = setTimeout(async () => {
+    cloudSaveTimer = null;
+    if (!currentUser || currentUser.uid !== syncUid || !vaultLoadedOnce) return;
+    const batch = drainVaultDeltas();
     try {
-      await saveDiaryVault(currentUser.uid, resources, folders, { driveRootFolderId });
+      await commitVaultDelta(syncUid, batch);
       renderSyncBadge();
     } catch (err) {
+      queueVaultDeltas(batch);
       showToast(`Cloud sync failed: ${err?.message || 'Unknown error'}`, 'error');
       renderSyncBadge();
     }
   }, 250);
 }
 
-async function flushVaultSyncNow() {
+async function flushVaultSyncNow(deltaOps = {}) {
   if (!currentUser) return;
+  queueVaultDeltas(deltaOps);
+  if (!vaultLoadedOnce) return;
   if (cloudSaveTimer) {
     clearTimeout(cloudSaveTimer);
     cloudSaveTimer = null;
   }
-  await saveDiaryVault(currentUser.uid, resources, folders, { driveRootFolderId });
-  renderSyncBadge();
+  const syncUid = currentUser.uid;
+  const batch = drainVaultDeltas();
+  try {
+    await commitVaultDelta(syncUid, batch);
+    renderSyncBadge();
+  } catch (err) {
+    queueVaultDeltas(batch);
+    throw err;
+  }
 }
 
 async function ensureDriveReadyAndRoot() {
@@ -191,8 +285,8 @@ async function ensureDriveReadyAndRoot() {
   if (resolvedRootId && resolvedRootId !== driveRootFolderId) {
     driveRootFolderId = resolvedRootId;
     setCachedRootFolderId(resolvedRootId);
-    if (currentUser) {
-      await flushVaultSyncNow().catch(() => {});
+    if (currentUser && vaultLoadedOnce) {
+      await flushVaultSyncNow({ driveRootFolderId: resolvedRootId }).catch(() => {});
     }
   }
   return driveRootFolderId;
@@ -202,8 +296,8 @@ async function ensureDriveFolderReady(folderObj) {
   const rootId = await ensureDriveReadyAndRoot();
   const prevId = folderObj.driveFolderId || '';
   const driveId = await ensureDriveFolderForLogicalFolder(folderObj, folders, rootId);
-  if (driveId && driveId !== prevId && currentUser) {
-    await flushVaultSyncNow().catch(() => {});
+  if (driveId && driveId !== prevId && currentUser && vaultLoadedOnce) {
+    await flushVaultSyncNow({ upsertFolders: [folderObj], driveRootFolderId: rootId }).catch(() => {});
   }
   return driveId;
 }
@@ -284,7 +378,7 @@ const previewCtrl = createPreviewController({
     else resources.unshift(updated);
     if (currentUser) {
       await upsertResourceRecord(currentUser.uid, updated);
-      await flushVaultSyncNow();
+      await flushVaultSyncNow({ upsertResources: [updated] });
     }
     renderAll();
   },
@@ -317,7 +411,7 @@ const uploadManager = new UploadQueueManager({
     const existingIdx = resources.findIndex((r) => r.id === newRes.id);
     if (existingIdx !== -1) resources[existingIdx] = newRes;
     else resources.unshift(newRes);
-    await flushVaultSyncNow();
+    await flushVaultSyncNow({ upsertResources: [newRes] });
     renderAll();
   },
   onQueueChange: (items, summary) => renderUploadQueue(items, summary),
@@ -353,7 +447,7 @@ const mimiCtrl = createMimiController({
       });
     }
     if (parentId) expandedFolderIds.add(parentId);
-    await flushVaultSyncNow();
+    await flushVaultSyncNow({ upsertFolders: [folder] });
     renderAll();
     return folder;
   },
@@ -371,7 +465,7 @@ const mimiCtrl = createMimiController({
     resObj.category = targetFolder.name;
     resObj.updatedAt = Date.now();
     if (currentUser) await upsertResourceRecord(currentUser.uid, resObj);
-    await flushVaultSyncNow();
+    await flushVaultSyncNow({ upsertResources: [resObj] });
     renderAll();
   },
   onCreateNote: async ({ title, content, folderId = 'folder_general', tags = [] }) => {
@@ -416,7 +510,7 @@ const mimiCtrl = createMimiController({
         error: '',
         meta: {},
       }).catch(() => {});
-      await flushVaultSyncNow();
+      await flushVaultSyncNow({ upsertResources: [note] });
     }
     renderAll();
     return note;
@@ -426,7 +520,7 @@ const mimiCtrl = createMimiController({
     if (idx !== -1) resources[idx] = updated;
     if (currentUser) {
       await upsertResourceRecord(currentUser.uid, updated);
-      await flushVaultSyncNow();
+      await flushVaultSyncNow({ upsertResources: [updated] });
     }
     renderAll();
   },
@@ -473,7 +567,7 @@ async function executeDeleteResources(ids) {
       }
       await deleteResourceRecord(currentUser.uid, t.id);
     }
-    await flushVaultSyncNow();
+    await flushVaultSyncNow({ deleteResourceIds: Array.from(idSet), deleteRequestedAt: Date.now() });
   }
   if (skippedDriveDeletes > 0) {
     showToast(
@@ -497,6 +591,7 @@ async function executeDeleteFolder(folderId) {
   if (hasValidDriveToken()) {
     generalDriveFolderId = await ensureDriveFolderReady(generalFolder).catch(() => '');
   }
+  const movedResources = [];
   for (const r of resources) {
     if (subtreeIds.has(r.folderId)) {
       if (r.driveFileId && generalDriveFolderId && hasValidDriveToken()) {
@@ -506,6 +601,7 @@ async function executeDeleteFolder(folderId) {
       r.folderId = generalFolder.id;
       r.folderName = generalFolder.name;
       r.updatedAt = Date.now();
+      movedResources.push(r);
       if (currentUser) await upsertResourceRecord(currentUser.uid, r);
     }
   }
@@ -519,7 +615,11 @@ async function executeDeleteFolder(folderId) {
     activeFolderId = null;
     activeViewMode = 'all';
   }
-  await flushVaultSyncNow();
+  await flushVaultSyncNow({
+    upsertResources: movedResources,
+    deleteFolderIds: Array.from(subtreeIds),
+    deleteRequestedAt: Date.now(),
+  });
   renderAll();
   showToast('Folder removed; contained resources were safely moved to General.', 'info');
 }
@@ -969,7 +1069,7 @@ function renderResourceTable() {
       r.isFavorite = !r.isFavorite;
       r.updatedAt = Date.now();
       if (currentUser) await upsertResourceRecord(currentUser.uid, r);
-      scheduleVaultSync();
+      scheduleVaultSync({ upsertResources: [r] });
       renderAll();
     });
   });
@@ -1164,6 +1264,8 @@ async function saveFolderModal() {
     return;
   }
 
+  let savedFolder = null;
+  const updatedChildren = [];
   if (editingFolderId) {
     const f = folders.find((item) => item.id === editingFolderId);
     if (f) {
@@ -1182,7 +1284,12 @@ async function saveFolderModal() {
       f.updatedAt = Date.now();
       // Keep Android folderName updated on direct child resources
       for (const r of resources) {
-        if (r.folderId === f.id) r.folderName = f.name;
+        if (r.folderId === f.id) {
+          r.folderName = f.name;
+          r.updatedAt = f.updatedAt;
+          updatedChildren.push(r);
+          if (currentUser) await upsertResourceRecord(currentUser.uid, r);
+        }
       }
 
       if (f.driveFolderId && hasValidDriveToken()) {
@@ -1203,6 +1310,7 @@ async function saveFolderModal() {
           }
         }
       }
+      savedFolder = f;
     }
   } else {
     const now = Date.now();
@@ -1225,10 +1333,14 @@ async function saveFolderModal() {
     if (parentId) expandedFolderIds.add(parentId);
     activeFolderId = folder.id;
     activeViewMode = 'folder';
+    savedFolder = folder;
   }
 
   document.getElementById('folder-modal').style.display = 'none';
-  await flushVaultSyncNow();
+  await flushVaultSyncNow({
+    upsertFolders: savedFolder ? [savedFolder] : [],
+    upsertResources: updatedChildren,
+  });
   renderAll();
   showToast('Folder saved and synced!', 'success');
 }
@@ -1340,7 +1452,7 @@ async function saveNoteOrLink() {
     }).catch(() => {});
   }
   await upsertResourceRecord(currentUser.uid, item);
-  await flushVaultSyncNow();
+  await flushVaultSyncNow({ upsertResources: [item] });
 
   document.getElementById('nl-title').value = '';
   document.getElementById('nl-url').value = '';
@@ -1553,6 +1665,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
 
   subscribeAuth(async (user) => {
+    clearPendingVaultDeltas();
     currentUser = user;
     if (user) {
       vaultLoadedOnce = false;
@@ -1570,7 +1683,17 @@ window.addEventListener('DOMContentLoaded', async () => {
           }
           vaultLoadedOnce = true;
           renderAll();
-          if (hasValidDriveToken() && !driveRootFolderId) {
+          if (
+            pendingVaultDeltas.upsertResources.size ||
+            pendingVaultDeltas.deleteResourceIds.size ||
+            pendingVaultDeltas.upsertFolders.size ||
+            pendingVaultDeltas.deleteFolderIds.size ||
+            (driveRootFolderId && driveRootFolderId !== vault.driveRootFolderId)
+          ) {
+            await flushVaultSyncNow({
+              driveRootFolderId: driveRootFolderId || '',
+            }).catch(() => {});
+          } else if (hasValidDriveToken() && !driveRootFolderId) {
             await ensureDriveReadyAndRoot().catch(() => {});
           }
         },
@@ -1592,9 +1715,12 @@ window.addEventListener('DOMContentLoaded', async () => {
 
       await mimiCtrl.loadUserMimiState();
     } else {
+      vaultLoadedOnce = false;
       resources = [];
       folders = createDefaultBaseFolders();
       driveRootFolderId = '';
+      selectedResourceIds.clear();
+      pendingSingleRepairResourceId = null;
       // Clear in-memory Drive token when signed out without erasing persisted metadata unless explicitly requested
       disconnectGoogleDrive({ clearPersistedGrant: false });
       extractedCache.clear();
@@ -1671,11 +1797,13 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
   document.getElementById('apply-starter-btn')?.addEventListener('click', async () => {
     const selected = Array.from(document.querySelectorAll('#starter-list input:checked')).map((el) => el.value);
+    const existingIds = new Set(folders.map((f) => f.id));
     const { folders: updated, createdCount } = applyStarterTemplates(folders, selected);
+    const newlyCreatedFolders = updated.filter((f) => !existingIds.has(f.id));
     folders = updated;
     document.getElementById('starter-modal').style.display = 'none';
     if (createdCount > 0) {
-      await flushVaultSyncNow();
+      await flushVaultSyncNow({ upsertFolders: newlyCreatedFolders });
       renderAll();
       showToast(`Added ${createdCount} starter folder(s) without duplicating existing ones.`, 'success');
     } else {
@@ -1722,6 +1850,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (hasValidDriveToken()) {
       targetDriveFolderId = await ensureDriveFolderReady(targetFolder).catch(() => '');
     }
+    const movedList = [];
     for (const r of resources) {
       if (selectedResourceIds.has(r.id)) {
         if (r.driveFileId && targetDriveFolderId && hasValidDriveToken()) {
@@ -1733,11 +1862,12 @@ window.addEventListener('DOMContentLoaded', async () => {
         r.folderId = targetFolder.id;
         r.folderName = targetFolder.name;
         r.updatedAt = Date.now();
+        movedList.push(r);
         if (currentUser) await upsertResourceRecord(currentUser.uid, r);
       }
     }
     selectedResourceIds.clear();
-    await flushVaultSyncNow();
+    await flushVaultSyncNow({ upsertResources: movedList });
     renderAll();
     showToast(`Moved selected files to "${targetFolder.name}".`, 'success');
   });

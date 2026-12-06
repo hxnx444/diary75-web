@@ -335,6 +335,9 @@ export class UploadQueueManager {
 
       const driveResult = await promise;
       item.uploadTask = null;
+      if (!driveResult?.driveFileId) {
+        throw new Error('Google Drive upload did not return a valid file ID; metadata not published.');
+      }
       item.driveFileId = driveResult.driveFileId;
       item.driveFolderId = driveResult.driveFolderId || targetDriveFolderId;
       item.progress = 100;
