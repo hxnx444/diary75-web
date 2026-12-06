@@ -16,11 +16,21 @@ import {
   isWebDownloadUrl,
   hasCloudBinary,
   inferStorageProvider,
+  saveActivityRecord,
+  getActivityRecord,
+  listActivityHistory,
+  fetchAuthoritativeVault,
 } from './firebase-client.js';
 import { DriveAuthExpiredError } from './drive-client.js';
 import { extractFileViaServer } from './upload-manager.js';
 import { findFolderByNameOrId } from './folder-tree.js';
 import { apiUrl, isGitHubPages } from './runtime-config.js';
+import {
+  generateActivityId,
+  buildOrganizationPlan,
+  resolveTargetFolder,
+  verifyLibraryIntegrity,
+} from './mimi-organization.js';
 
 function escapeHtml(str = '') {
   return String(str)
@@ -51,6 +61,8 @@ export function createMimiController({
   extractedCache,
   onCreateFolder,
   onMoveResource,
+  onOrganizeResources,
+  onUndoOrganization,
   onCreateNote,
   onSaveResource,
   onDeleteResourceConfirmed,
@@ -65,6 +77,7 @@ export function createMimiController({
   let activeConvId = null;
   let activeMessages = [];
   let memories = [];
+  let recentActivities = [];
   let attachedResourceIds = [];
   let convSearchQuery = '';
   let isSending = false;
@@ -139,20 +152,23 @@ export function createMimiController({
       activeConvId = null;
       activeMessages = [];
       memories = [];
+      recentActivities = [];
       renderSidebar();
       renderMessages();
       return;
     }
 
-    const [convPage, memList] = await Promise.all([
+    const [convPage, memList, actList] = await Promise.all([
       listConversationsPage(uid, 25, null),
       listMemories(uid, 60),
+      listActivityHistory(uid, { maxItems: 10 }),
       warmExtractedCache(uid),
     ]);
 
     conversations = convPage.items || [];
     convLastDoc = convPage.lastDoc || null;
     memories = memList || [];
+    recentActivities = actList || [];
 
     if (conversations.length > 0) {
       await selectConversation(conversations[0].id);
@@ -468,11 +484,149 @@ export function createMimiController({
         return { ok: true, documents: contents };
       }
 
+      if (name === 'organize_resources') {
+        const uid = getUid();
+        if (!uid) return { ok: false, error: 'Sign in with Google is required to organize resources.' };
+        const foldersToCreate = Array.isArray(args.foldersToCreate) ? args.foldersToCreate : [];
+        const moves = Array.isArray(args.moves) ? args.moves : [];
+        const planSummary = String(args.planSummary || 'Bulk organization plan').trim();
+
+        const plan = buildOrganizationPlan({
+          existingResources: getResources(),
+          existingFolders: getFolders(),
+          foldersToCreate,
+          moves,
+          planSummary,
+        });
+
+        if (!plan.valid) {
+          return {
+            ok: false,
+            error: `Organization plan validation failed: ${plan.errors.join('; ')}`,
+            planErrors: plan.errors,
+          };
+        }
+
+        const orgResult = await onOrganizeResources(plan, activeConvId);
+        if (orgResult?.activity) {
+          recentActivities.unshift(orgResult.activity);
+        }
+        return {
+          ok: Boolean(orgResult.ok),
+          activityId: orgResult.activityId,
+          summary: plan.planSummary,
+          foldersCreated: orgResult.executedFolders?.map((f) => f.name) || [],
+          resourcesMoved: orgResult.executedMoves?.map((m) => ({ title: m.title, to: m.toFolderName })) || [],
+          verificationResults: orgResult.verificationResults,
+          error: orgResult.error || '',
+        };
+      }
+
+      if (name === 'search_activity_history') {
+        const uid = getUid();
+        if (!uid) return { ok: false, error: 'Sign in with Google to view activity history.' };
+        const q = String(args.query || '').toLowerCase().trim();
+        const opType = args.operationType || null;
+        const limitNum = Math.min(20, Math.max(1, Number(args.limit) || 5));
+
+        const history = await listActivityHistory(uid, { maxItems: 25, operationType: opType });
+        const filtered = history.filter((a) => {
+          if (!q) return true;
+          const hay = `${a.summary || ''} ${a.operationType || ''} ${(a.failedOperations || []).join(' ')} ${(a.successfulOperations || []).map((o) => o.name || o.title || '').join(' ')}`.toLowerCase();
+          return hay.includes(q);
+        });
+
+        return {
+          ok: true,
+          count: filtered.length,
+          activities: filtered.slice(0, limitNum).map((a) => ({
+            activityId: a.activityId,
+            timestamp: a.timestamp,
+            date: new Date(a.timestamp).toLocaleString(),
+            operationType: a.operationType,
+            status: a.status,
+            summary: a.summary,
+            affectedResourceCount: (a.affectedResourceIds || []).length,
+            affectedFolderCount: (a.affectedFolderIds || []).length,
+            successfulOperations: a.successfulOperations,
+            failedOperations: a.failedOperations,
+            verificationResults: a.verificationResults,
+          })),
+        };
+      }
+
+      if (name === 'get_activity_details') {
+        const uid = getUid();
+        if (!uid) return { ok: false, error: 'Sign in with Google to view activity details.' };
+        const act = await getActivityRecord(uid, args.activityId);
+        if (!act) return { ok: false, error: `Activity record "${args.activityId}" not found.` };
+        return {
+          ok: true,
+          activity: {
+            activityId: act.activityId,
+            timestamp: act.timestamp,
+            date: new Date(act.timestamp).toLocaleString(),
+            operationType: act.operationType,
+            status: act.status,
+            summary: act.summary,
+            beforeState: act.beforeState,
+            afterState: act.afterState,
+            successfulOperations: act.successfulOperations,
+            failedOperations: act.failedOperations,
+            verificationResults: act.verificationResults,
+            errorDetails: act.errorDetails,
+          },
+        };
+      }
+
+      if (name === 'verify_library_state') {
+        const uid = getUid();
+        if (!uid) return { ok: false, error: 'Sign in with Google to verify library state.' };
+        const vault = await fetchAuthoritativeVault(uid);
+        const report = verifyLibraryIntegrity({ authoritativeVault: vault });
+        return {
+          ok: true,
+          libraryHealth: report,
+          totalResources: report.totalResources,
+          totalFolders: report.totalFolders,
+          orphanResources: report.orphanResources,
+          missingBinaryCount: report.missingBinaryCount,
+          status: report.healthy
+            ? 'Library is in a healthy, verified state.'
+            : 'Library has orphan or unassigned resources.',
+        };
+      }
+
+      if (name === 'undo_organization') {
+        const uid = getUid();
+        if (!uid) return { ok: false, error: 'Sign in with Google to undo an activity.' };
+        const actId = String(args.activityId || '').trim();
+        if (!actId) return { ok: false, error: 'activityId is required for undo.' };
+        const undoResult = await onUndoOrganization(actId);
+        if (undoResult?.undoRecord) {
+          recentActivities.unshift(undoResult.undoRecord);
+        }
+        return {
+          ok: Boolean(undoResult.ok),
+          message: `Reverted ${undoResult.revertedCount} resource(s) back to their prior folders.`,
+          revertedCount: undoResult.revertedCount,
+          failedCount: undoResult.failedCount,
+          undoActivityId: undoResult.undoActivityId,
+        };
+      }
+
       if (name === 'create_folder') {
         let parentId = null;
         if (args.parentFolderNameOrId) {
-          const parent = findFolderByNameOrId(folders, args.parentFolderNameOrId);
-          if (parent) parentId = parent.id;
+          const parent = resolveTargetFolder(folders, args.parentFolderNameOrId);
+          if (parent) {
+            parentId = parent.id;
+          } else {
+            return {
+              ok: false,
+              error: `Parent folder "${args.parentFolderNameOrId}" not found. Creation aborted to prevent misplaced root folders.`,
+            };
+          }
         }
         const created = await onCreateFolder({
           name: args.name,
@@ -480,15 +634,55 @@ export function createMimiController({
           description: args.description || '',
           icon: args.icon || '📁',
         });
+        if (uid && created) {
+          const act = {
+            activityId: generateActivityId(),
+            conversationId: activeConvId || '',
+            operationType: 'create_folder',
+            timestamp: Date.now(),
+            status: 'success',
+            summary: `Created folder "${created.name}"${parentId ? ` under parent ${parentId}` : ''}`,
+            affectedFolderIds: [created.id],
+            affectedResourceIds: [],
+            successfulOperations: [{ type: 'create_folder', folderId: created.id, name: created.name }],
+            verificationResults: { verified: true },
+          };
+          await saveActivityRecord(uid, act).catch(() => {});
+          recentActivities.unshift(act);
+        }
         return { ok: true, folder: created };
       }
 
       if (name === 'move_resource') {
-        const resObj = resources.find((r) => r.id === args.resourceId);
-        if (!resObj) return { ok: false, error: `Resource ${args.resourceId} not found.` };
-        const folderObj = findFolderByNameOrId(folders, args.targetFolderIdOrName);
+        const resObj = resources.find((r) => r.id === args.resourceId || r.title === args.resourceId);
+        if (!resObj) return { ok: false, error: `Resource "${args.resourceId}" not found.` };
+        const folderObj = resolveTargetFolder(folders, args.targetFolderIdOrName);
         if (!folderObj) return { ok: false, error: `Target folder "${args.targetFolderIdOrName}" not found.` };
+        const prevFolder = resObj.folderName || 'General';
         await onMoveResource(resObj.id, folderObj.id);
+        if (uid) {
+          const act = {
+            activityId: generateActivityId(),
+            conversationId: activeConvId || '',
+            operationType: 'move_resource',
+            timestamp: Date.now(),
+            status: 'success',
+            summary: `Moved "${resObj.title}" from "${prevFolder}" to "${folderObj.name}"`,
+            affectedFolderIds: [folderObj.id],
+            affectedResourceIds: [resObj.id],
+            beforeState: {
+              resourceAssignments: [
+                { resourceId: resObj.id, previousFolderId: resObj.folderId, previousFolderName: prevFolder },
+              ],
+            },
+            successfulOperations: [
+              { type: 'move_resource', resourceId: resObj.id, from: prevFolder, to: folderObj.name },
+            ],
+            verificationResults: { verified: true },
+          };
+          await saveActivityRecord(uid, act).catch(() => {});
+          recentActivities.unshift(act);
+        }
         return { ok: true, resourceId: resObj.id, movedToFolder: folderObj.name };
       }
 
@@ -531,19 +725,32 @@ export function createMimiController({
       }
 
       if (name === 'save_memory') {
+        const content = String(args.content || '').trim();
+        if (!content) return { ok: false, error: 'Empty memory content.' };
+        if (!uid) {
+          return { ok: false, error: 'Sign in with Google is required to save persistent memories.' };
+        }
         const mem = {
           id: `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          content: String(args.content || '').trim(),
+          content,
           category: String(args.category || 'context').trim(),
           sourceConversationId: activeConvId || '',
           createdAt: Date.now(),
           updatedAt: Date.now(),
         };
-        if (!mem.content) return { ok: false, error: 'Empty memory content.' };
-        memories.unshift(mem);
-        if (uid) await saveMemoryRecord(uid, mem).catch(() => {});
-        renderMemoryList();
-        return { ok: true, memoryId: mem.id, content: mem.content };
+        try {
+          await saveMemoryRecord(uid, mem);
+          memories.unshift(mem);
+          renderMemoryList();
+          return { ok: true, memoryId: mem.id, content: mem.content, verified: true };
+        } catch (err) {
+          memories = memories.filter((m) => m.id !== mem.id);
+          renderMemoryList();
+          return {
+            ok: false,
+            error: `Failed to persist memory to Firestore: ${err?.message || 'Write failed'}. Memory was not saved.`,
+          };
+        }
       }
 
       if (name === 'request_delete_confirmation') {
@@ -655,6 +862,7 @@ export function createMimiController({
         resourceCatalog,
         retrievedContexts,
         attachedImages,
+        recentActivities: recentActivities.slice(0, 5),
       };
 
       const pendingConfirmations = [];
@@ -723,6 +931,7 @@ export function createMimiController({
               extractionStatus: r.extractionStatus || 'none',
             })),
             retrievedContexts,
+            recentActivities: recentActivities.slice(0, 5),
             toolContinuation: { contents: nextContents },
           };
         } else {
@@ -1044,11 +1253,20 @@ export function createMimiController({
         if (!mem) return;
         const updatedText = await onPromptInput?.('Edit Persistent Memory', mem.content);
         if (updatedText && updatedText.trim()) {
+          const prev = mem.content;
           mem.content = updatedText.trim();
           mem.updatedAt = Date.now();
           const uid = getUid();
-          if (uid) await saveMemoryRecord(uid, mem).catch(() => {});
-          renderMemoryList();
+          if (uid) {
+            try {
+              await saveMemoryRecord(uid, mem);
+              renderMemoryList();
+              onToast?.('Memory updated.', 'success');
+            } catch (err) {
+              mem.content = prev;
+              onToast?.(`Could not update memory: ${err?.message || 'Error'}`, 'error');
+            }
+          }
         }
       });
     });
@@ -1083,6 +1301,11 @@ export function createMimiController({
       const cat = document.getElementById('mimi-new-memory-cat')?.value || 'preference';
       const val = inp?.value.trim();
       if (!val) return;
+      const uid = getUid();
+      if (!uid) {
+        onToast?.('Sign in with Google first to save memories.', 'error');
+        return;
+      }
       const mem = {
         id: `mem_${Date.now()}`,
         content: val,
@@ -1090,11 +1313,15 @@ export function createMimiController({
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
-      memories.unshift(mem);
-      if (inp) inp.value = '';
-      const uid = getUid();
-      if (uid) await saveMemoryRecord(uid, mem).catch(() => {});
-      renderMemoryList();
+      try {
+        await saveMemoryRecord(uid, mem);
+        memories.unshift(mem);
+        if (inp) inp.value = '';
+        renderMemoryList();
+        onToast?.('Memory saved and verified.', 'success');
+      } catch (err) {
+        onToast?.(`Could not save memory: ${err?.message || 'Write failed'}`, 'error');
+      }
     });
     document.querySelectorAll('[data-mimi-prompt]').forEach((btn) => {
       btn.addEventListener('click', () => sendMessage(btn.dataset.mimiPrompt));
@@ -1109,5 +1336,7 @@ export function createMimiController({
     bindUiEvents,
     renderMemoryList,
     getStatus: () => mimiStatus,
+    getActiveConvId: () => activeConvId,
+    getRecentActivities: () => recentActivities,
   };
 }

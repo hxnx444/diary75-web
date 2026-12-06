@@ -590,12 +590,43 @@ export async function listMemories(uid, maxItems = 60) {
 }
 
 export async function saveMemoryRecord(uid, memory) {
-  if (!db || !uid) return;
+  if (!db || !uid) throw new Error('Sign in with Google to save persistent memories.');
+  if (!memory?.id) throw new Error('Missing memory ID.');
+  const content = String(memory.content || '').trim();
+  if (!content) throw new Error('Memory content cannot be empty.');
+
+  const clean = {
+    id: String(memory.id),
+    content,
+    category: String(memory.category || 'context').trim(),
+    sourceConversationId: String(memory.sourceConversationId || '').trim(),
+    createdAt: Number(memory.createdAt) || Date.now(),
+    updatedAt: Number(memory.updatedAt) || Date.now(),
+  };
+
   try {
-    await setDoc(doc(db, 'users', uid, 'mimi_memories', memory.id), memory, { merge: true });
+    const memRef = doc(db, 'users', uid, 'mimi_memories', clean.id);
+    await setDoc(memRef, clean, { merge: true });
+    // Post-write read verification to guarantee durability
+    const snap = await getDoc(memRef);
+    if (!snap.exists()) {
+      throw new Error('Memory persistence verification failed (document not found after write).');
+    }
+    return snap.data();
   } catch (err) {
     recordSubcollectionWarning('mimi_memories', err);
     throw err;
+  }
+}
+
+export async function fetchMemoryRecord(uid, memoryId) {
+  if (!db || !uid || !memoryId) return null;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'mimi_memories', memoryId));
+    return snap.exists() ? snap.data() : null;
+  } catch (err) {
+    recordSubcollectionWarning('mimi_memories', err);
+    return null;
   }
 }
 
@@ -607,4 +638,93 @@ export async function deleteMemoryRecord(uid, memoryId) {
     recordSubcollectionWarning('mimi_memories', err);
     throw err;
   }
+}
+
+// Mimi Durable Activity History under users/{uid}/mimi_activity/{activityId}
+export async function saveActivityRecord(uid, activity) {
+  if (!db || !uid) throw new Error('Sign in with Google to record activity.');
+  if (!activity?.activityId) throw new Error('Missing activityId.');
+
+  const cleanActivity = {
+    activityId: String(activity.activityId),
+    conversationId: String(activity.conversationId || ''),
+    operationType: String(activity.operationType || 'organization'),
+    timestamp: Number(activity.timestamp) || Date.now(),
+    status: String(activity.status || 'success'), // success | partial | failed | in_progress
+    summary: String(activity.summary || '').trim(),
+    affectedResourceIds: Array.isArray(activity.affectedResourceIds) ? activity.affectedResourceIds : [],
+    affectedFolderIds: Array.isArray(activity.affectedFolderIds) ? activity.affectedFolderIds : [],
+    beforeState: activity.beforeState && typeof activity.beforeState === 'object' ? activity.beforeState : {},
+    afterState: activity.afterState && typeof activity.afterState === 'object' ? activity.afterState : {},
+    successfulOperations: Array.isArray(activity.successfulOperations) ? activity.successfulOperations : [],
+    failedOperations: Array.isArray(activity.failedOperations) ? activity.failedOperations : [],
+    verificationResults:
+      activity.verificationResults && typeof activity.verificationResults === 'object'
+        ? activity.verificationResults
+        : {},
+    errorDetails: String(activity.errorDetails || ''),
+  };
+
+  try {
+    const actRef = doc(db, 'users', uid, 'mimi_activity', cleanActivity.activityId);
+    await setDoc(actRef, cleanActivity, { merge: true });
+    return cleanActivity;
+  } catch (err) {
+    recordSubcollectionWarning('mimi_activity', err);
+    throw err;
+  }
+}
+
+export async function getActivityRecord(uid, activityId) {
+  if (!db || !uid || !activityId) return null;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'mimi_activity', activityId));
+    return snap.exists() ? snap.data() : null;
+  } catch (err) {
+    recordSubcollectionWarning('mimi_activity', err);
+    return null;
+  }
+}
+
+export async function listActivityHistory(uid, { maxItems = 20, operationType = null } = {}) {
+  if (!db || !uid) return [];
+  try {
+    const colRef = collection(db, 'users', uid, 'mimi_activity');
+    const q = query(colRef, orderBy('timestamp', 'desc'), limit(maxItems));
+    const snap = await getDocs(q);
+    let items = snap.docs.map((d) => d.data());
+    if (operationType && operationType !== 'all') {
+      items = items.filter((a) => a.operationType === operationType);
+    }
+    return items;
+  } catch (err) {
+    recordSubcollectionWarning('mimi_activity', err);
+    return [];
+  }
+}
+
+// Authoritative Vault fetch directly from Firestore (bypassing in-memory cache for pre/post-flight verification)
+export async function fetchAuthoritativeVault(uid) {
+  if (!db || !uid) return { exists: false, resources: [], folders: [], rawPayload: {} };
+  const snap = await getDoc(doc(db, 'users', uid, 'sync', 'diary_vault'));
+  if (!snap.exists()) {
+    return { exists: false, resources: [], folders: [], rawPayload: {}, summary: {}, lastUpdatedEpochMs: 0 };
+  }
+  const data = snap.data() || {};
+  let payload = {};
+  try {
+    payload = parseVaultPayloadJson(data.payloadJson);
+  } catch (err) {
+    console.error('fetchAuthoritativeVault parse error:', err);
+    throw err;
+  }
+  return {
+    exists: true,
+    resources: Array.isArray(payload.resources) ? payload.resources : [],
+    folders: Array.isArray(payload.folders) ? payload.folders : [],
+    driveRootFolderId: payload.driveRootFolderId || '',
+    rawPayload: payload,
+    summary: data.summary || {},
+    lastUpdatedEpochMs: Number(data.lastUpdatedEpochMs) || 0,
+  };
 }

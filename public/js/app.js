@@ -15,7 +15,15 @@ import {
   inferStorageProvider,
   hasCloudBinary,
   isResourceUploadFailedOrMissingBinary,
+  saveActivityRecord,
+  getActivityRecord,
+  listActivityHistory,
+  fetchAuthoritativeVault,
 } from './firebase-client.js';
+import {
+  executeSafeOrganization,
+  revertOrganizationActivity,
+} from './mimi-organization.js';
 import {
   connectGoogleDrive,
   disconnectGoogleDrive,
@@ -467,6 +475,86 @@ const mimiCtrl = createMimiController({
     if (currentUser) await upsertResourceRecord(currentUser.uid, resObj);
     await flushVaultSyncNow({ upsertResources: [resObj] });
     renderAll();
+  },
+  onOrganizeResources: async (plan, convId = '') => {
+    if (!currentUser) throw new Error('Sign in with Google to organize resources.');
+    const result = await executeSafeOrganization({
+      uid: currentUser.uid,
+      conversationId: convId || mimiCtrl?.getActiveConvId?.() || '',
+      plan,
+      getAuthoritativeVault: fetchAuthoritativeVault,
+      commitVaultDelta,
+      upsertResourceRecord,
+      saveActivityRecord,
+      moveDriveFile: async (driveFileId, targetFolderId, previousFolderId) => {
+        if (!hasValidDriveToken()) return;
+        const targetFolder = folders.find((f) => f.id === targetFolderId);
+        if (!targetFolder) return;
+        const targetDriveFolderId = await ensureDriveFolderReady(targetFolder);
+        const prevDriveFolderId = previousFolderId
+          ? folders.find((f) => f.id === previousFolderId)?.driveFolderId || ''
+          : '';
+        await moveDriveItem(driveFileId, targetDriveFolderId, prevDriveFolderId);
+      },
+      driveTokenValid: hasValidDriveToken(),
+    });
+
+    if (result.ok) {
+      if (Array.isArray(result.executedFolders) && result.executedFolders.length > 0) {
+        for (const ef of result.executedFolders) {
+          if (!folders.find((f) => f.id === ef.id)) {
+            folders.push(ef);
+          }
+          expandedFolderIds.add(ef.id);
+          if (ef.parentId) expandedFolderIds.add(ef.parentId);
+        }
+      }
+      if (Array.isArray(result.updatedResources) && result.updatedResources.length > 0) {
+        for (const ur of result.updatedResources) {
+          const idx = resources.findIndex((r) => r.id === ur.id);
+          if (idx !== -1) resources[idx] = ur;
+          else resources.unshift(ur);
+          if (ur.folderId) expandedFolderIds.add(ur.folderId);
+        }
+      }
+      renderAll();
+      showToast(
+        `Organized ${result.executedMoves?.length || 0} resource(s) into ${result.executedFolders?.length || 0} folder(s) safely!`,
+        'success'
+      );
+    } else {
+      if (result.successfulOperations?.length > 0) {
+        renderAll();
+        showToast(
+          `Partial organization: ${result.successfulOperations.length} succeeded, but issues occurred: ${result.error || 'check activity log'}`,
+          'info'
+        );
+      } else {
+        showToast(`Organization aborted: ${result.error || 'Validation failed'}`, 'error');
+      }
+    }
+    return result;
+  },
+  onUndoOrganization: async (activityId) => {
+    if (!currentUser) throw new Error('Sign in with Google to undo an activity.');
+    const result = await revertOrganizationActivity({
+      uid: currentUser.uid,
+      activityId,
+      getActivityRecord,
+      getAuthoritativeVault: fetchAuthoritativeVault,
+      commitVaultDelta,
+      upsertResourceRecord,
+      saveActivityRecord,
+    });
+    if (result.ok) {
+      const refreshedVault = await fetchAuthoritativeVault(currentUser.uid);
+      if (Array.isArray(refreshedVault.resources)) {
+        resources = refreshedVault.resources;
+      }
+      renderAll();
+      showToast(`Reverted ${result.revertedCount} resource(s).`, 'info');
+    }
+    return result;
   },
   onCreateNote: async ({ title, content, folderId = 'folder_general', tags = [] }) => {
     const folderObj = folders.find((f) => f.id === folderId) || getActiveFolderObject();

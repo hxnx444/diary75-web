@@ -1,10 +1,11 @@
-const CACHE_NAME = 'diary75-pwa-v8';
+const CACHE_NAME = 'diary75-pwa-v9';
 const ASSETS_TO_CACHE = [
   './',
   './manifest.json',
   './public/css/styles.css',
   './public/js/app.js',
   './public/js/vault-sync.js',
+  './public/js/mimi-organization.js',
   './public/js/drive-client.js',
   './public/js/browser-extractor.js',
 ];

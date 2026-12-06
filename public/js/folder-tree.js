@@ -149,12 +149,85 @@ export function isDescendantOrSelf(folders, candidateParentId, folderId) {
   return descendants.has(candidateParentId);
 }
 
-export function findFolderByNameOrId(folders, nameOrId) {
-  if (!nameOrId) return null;
-  const exactId = folders.find((f) => f.id === nameOrId);
+export function stripFolderEmoji(str = '') {
+  return String(str || '')
+    .replace(/[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function findFolderByNameOrId(folders, nameOrId, contextParentId = null) {
+  if (!nameOrId || !Array.isArray(folders)) return null;
+  const raw = String(nameOrId).trim();
+  if (!raw) return null;
+
+  // 1. Direct ID match
+  const exactId = folders.find((f) => f && f.id === raw);
   if (exactId) return exactId;
-  const lower = String(nameOrId).trim().toLowerCase();
-  return folders.find((f) => f.name.toLowerCase() === lower) || null;
+
+  // 2. Hierarchical path match: e.g. "University / Lectures" or "University > Lectures"
+  const pathDelimMatch = raw.match(/[\/›>→]|->/);
+  if (pathDelimMatch) {
+    const parts = raw
+      .split(/[\/›>→]|->/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length > 1) {
+      let currentParentId = contextParentId || null;
+      let matched = null;
+      for (let i = 0; i < parts.length; i++) {
+        const seg = parts[i];
+        matched = folders.find(
+          (f) =>
+            f &&
+            (currentParentId === null || f.parentId === currentParentId) &&
+            (f.name.toLowerCase() === seg.toLowerCase() ||
+              stripFolderEmoji(f.name).toLowerCase() === stripFolderEmoji(seg).toLowerCase())
+        );
+        if (!matched && i === 0 && currentParentId !== null) {
+          matched = folders.find(
+            (f) =>
+              f &&
+              f.parentId === null &&
+              (f.name.toLowerCase() === seg.toLowerCase() ||
+                stripFolderEmoji(f.name).toLowerCase() === stripFolderEmoji(seg).toLowerCase())
+          );
+        }
+        if (!matched) break;
+        currentParentId = matched.id;
+      }
+      if (matched) return matched;
+    }
+  }
+
+  const lower = raw.toLowerCase();
+  const cleanLower = stripFolderEmoji(raw).toLowerCase();
+
+  // 3. If contextParentId is specified, search child folders of that parent first
+  if (contextParentId) {
+    const childMatch = folders.find(
+      (f) =>
+        f &&
+        f.parentId === contextParentId &&
+        (f.name.toLowerCase() === lower ||
+          stripFolderEmoji(f.name).toLowerCase() === cleanLower)
+    );
+    if (childMatch) return childMatch;
+  }
+
+  // 4. Case-insensitive exact name match
+  const exactName = folders.find((f) => f && f.name.toLowerCase() === lower);
+  if (exactName) return exactName;
+
+  // 5. Emoji-stripped match
+  if (cleanLower) {
+    const cleanMatch = folders.find(
+      (f) => f && stripFolderEmoji(f.name).toLowerCase() === cleanLower
+    );
+    if (cleanMatch) return cleanMatch;
+  }
+
+  return null;
 }
 
 export function applyStarterTemplates(existingFolders, selectedRootNames = null) {

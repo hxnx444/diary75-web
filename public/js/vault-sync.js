@@ -240,6 +240,34 @@ export function mergeVaultPayload(latestCloudPayload = {}, ops = {}) {
     }
   }
 
+  // Ensure folder_general is always present
+  if (!folderMap.has('folder_general')) {
+    folderMap.set('folder_general', {
+      id: 'folder_general',
+      name: 'General',
+      parentId: null,
+      icon: '📁',
+      description: 'Default workspace collection',
+      createdAt: Number(base.exportedAt) || Date.now(),
+      updatedAt: Number(base.exportedAt) || Date.now(),
+    });
+  }
+
+  // Ensure any folder referenced by resources exists in folderMap so resources never become orphaned
+  for (const r of resourceMap.values()) {
+    if (r.folderId && !folderMap.has(r.folderId)) {
+      folderMap.set(r.folderId, {
+        id: r.folderId,
+        name: r.folderName || r.category || 'General',
+        parentId: null,
+        icon: '📁',
+        description: 'Synced collection',
+        createdAt: r.createdAt || Date.now(),
+        updatedAt: r.updatedAt || Date.now(),
+      });
+    }
+  }
+
   const nextPayload = {
     ...base,
     app: base.app || 'Diary75',
