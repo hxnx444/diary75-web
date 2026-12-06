@@ -4,14 +4,15 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Diary75 • Personal Resource Manager</title>
-  <meta name="description" content="Y2K Pixel Bubblegum Personal Resource Manager with real-time Android sync, Firebase Storage, and Mimi Gemini AI Companion.">
+  <meta name="description" content="Y2K Pixel Bubblegum Personal Resource Manager with real-time Android sync, Google Drive storage, and Mimi Gemini AI Companion.">
   <meta property="og:title" content="Diary75 • Personal Resource Manager">
-  <meta property="og:description" content="Y2K Pixel Bubblegum Personal Resource Manager with real-time Android sync, Firebase Storage, and Mimi Gemini AI Companion.">
+  <meta property="og:description" content="Y2K Pixel Bubblegum Personal Resource Manager with real-time Android sync, Google Drive storage, and Mimi Gemini AI Companion.">
   <link rel="manifest" href="./manifest.json">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&family=Pixelify+Sans:wght@400;500;600;700&family=Press+Start+2P&family=Silkscreen:wght@400;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="./public/css/styles.css">
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
 
@@ -24,6 +25,7 @@
 
     <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
       <div class="pixel-badge" id="auth-status-badge">SIGN IN REQUIRED</div>
+      <div class="pixel-badge" id="drive-status-badge" style="cursor:pointer;" title="Google Drive binary storage status">DRIVE: OFF</div>
       <span class="pixel-badge" id="mimi-diag-pill" style="cursor:pointer;" title="Click for system status">CHECKING...</span>
     </div>
 
@@ -57,6 +59,9 @@
     <div style="font-size: 11px; color: var(--ink-secondary);" id="storage-usage-text">
       0 resources • 1 folder
     </div>
+    <button class="pixel-btn" style="width: 100%; justify-content: center;" id="drive-auth-btn">
+      ☁ CONNECT GOOGLE DRIVE
+    </button>
     <button class="pixel-btn pixel-btn-pink" style="width: 100%; justify-content: center;" id="auth-btn">
       SIGN IN GOOGLE
     </button>
@@ -71,7 +76,7 @@
         <button class="pixel-btn mobile-nav-btn" id="mobile-menu-btn">☰</button>
         <div>
           <h1 id="view-title">ALL RESOURCES</h1>
-          <div class="header-subtitle" id="view-subtitle">Synced in real-time with Diary75 Android & Firebase Storage</div>
+          <div class="header-subtitle" id="view-subtitle">Synced with Diary75 Android, Firestore &amp; Google Drive</div>
         </div>
       </div>
       <div class="header-actions">
@@ -83,6 +88,17 @@
       </div>
     </header>
 
+    <!-- Google Drive Auth / Reconnect Banner -->
+    <div id="drive-auth-banner" class="preview-notice" style="display:none; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+      <div id="drive-auth-banner-text" style="font-size:12.5px;">
+        <strong>Google Drive Required for New Uploads:</strong> Authorize Google Drive (<code>drive.file</code>) to upload, preview, and download Drive files.
+      </div>
+      <div style="display:flex; gap:6px; align-items:center;">
+        <button class="pixel-btn pixel-btn-pink" id="drive-banner-connect-btn">CONNECT / RECONNECT DRIVE</button>
+        <button class="pixel-btn" id="drive-banner-dismiss-btn" style="padding:4px 8px; font-size:11px;">HIDE</button>
+      </div>
+    </div>
+
     <!-- VIEW 1: RESOURCE LIBRARY -->
     <section id="view-library" class="view-section">
       <!-- Breadcrumbs & Subfolders -->
@@ -92,13 +108,26 @@
       <!-- Direct Drag & Drop Zone for Current Folder -->
       <div id="inline-drop-banner" class="inline-drop-banner">
         <div>
-          <strong>Bulk Drop Zone:</strong> Drag & drop multiple PDF, DOCX, PPTX, XLSX, TXT/MD, or image files here to upload into the active folder.
+          <strong>Google Drive Bulk Drop Zone:</strong> Drag &amp; drop multiple PDF, DOCX, PPTX, XLSX, TXT/MD, or image files here to upload directly into the active folder inside <code>Diary75 Library</code>.
         </div>
         <label class="pixel-btn pixel-btn-pink" style="cursor:pointer;">
           SELECT MULTIPLE FILES
           <input type="file" id="inline-file-input" multiple style="display:none;">
         </label>
       </div>
+
+      <!-- Preserved Failed / Incomplete Uploads Recovery Banner -->
+      <div id="failed-recovery-banner" class="preview-notice" style="display:none; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:10px; border-color:var(--danger);">
+        <div id="failed-recovery-text" style="font-size:12.5px;"></div>
+        <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+          <label class="pixel-btn pixel-btn-pink" style="cursor:pointer;">
+            ☁ MATCH &amp; RE-UPLOAD TO DRIVE
+            <input type="file" id="batch-repair-input" multiple style="display:none;">
+          </label>
+          <button class="pixel-btn" id="failed-recovery-dismiss-btn" style="padding:4px 8px; font-size:11px;">HIDE</button>
+        </div>
+      </div>
+      <input type="file" id="single-repair-input" style="display:none;">
 
       <!-- Active Upload Queue -->
       <div id="upload-queue-panel" class="pixel-card upload-queue-panel" style="display:none;">

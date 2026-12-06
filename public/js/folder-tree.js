@@ -59,11 +59,13 @@ export function ensureFolderIntegrity(rawFolders, resources = []) {
   for (const f of list) {
     if (!f || !f.id || !f.name) continue;
     map.set(f.id, {
+      ...f,
       id: String(f.id),
       name: String(f.name).trim(),
       parentId: f.parentId || null,
       icon: f.icon || '📁',
       description: f.description || '',
+      driveFolderId: f.driveFolderId || '',
       createdAt: Number(f.createdAt) || Date.now(),
       updatedAt: Number(f.updatedAt) || Number(f.createdAt) || Date.now(),
     });

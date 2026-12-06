@@ -1,9 +1,11 @@
-const CACHE_NAME = 'diary75-pwa-v3';
+const CACHE_NAME = 'diary75-pwa-v4';
 const ASSETS_TO_CACHE = [
   './',
   './manifest.json',
   './public/css/styles.css',
   './public/js/app.js',
+  './public/js/drive-client.js',
+  './public/js/browser-extractor.js',
 ];
 
 self.addEventListener('install', (event) => {
@@ -32,7 +34,11 @@ self.addEventListener('fetch', (event) => {
     url.origin.includes('firestore.googleapis.com') ||
     url.origin.includes('firebasestorage.googleapis.com') ||
     url.origin.includes('googleapis.com') ||
-    url.origin.includes('firebaseapp.com')
+    url.origin.includes('accounts.google.com') ||
+    url.origin.includes('apis.google.com') ||
+    url.origin.includes('firebaseapp.com') ||
+    url.origin.includes('cdn.jsdelivr.net') ||
+    url.origin.includes('cdn.sheetjs.com')
   ) {
     event.respondWith(fetch(event.request));
     return;

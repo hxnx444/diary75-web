@@ -6,9 +6,9 @@
   "main": "server.js",
   "scripts": {
     "dev": "node server.js",
-    "build": "node --check server.js && node --check lib/extractor.js && node --check lib/mimi-agent.js && node --check public/js/app.js && node --check public/js/firebase-client.js && node --check public/js/folder-tree.js && node --check public/js/upload-manager.js && node --check public/js/preview-modal.js && node --check public/js/mimi-ui.js && node --check public/js/runtime-config.js",
+    "build": "node --check server.js && node --check lib/extractor.js && node --check lib/mimi-agent.js && node --check public/js/app.js && node --check public/js/firebase-client.js && node --check public/js/drive-client.js && node --check public/js/browser-extractor.js && node --check public/js/folder-tree.js && node --check public/js/upload-manager.js && node --check public/js/preview-modal.js && node --check public/js/mimi-ui.js && node --check public/js/runtime-config.js",
     "start": "node server.js",
-    "lint": "node --check server.js && node --check lib/extractor.js && node --check lib/mimi-agent.js && node --check public/js/app.js && node --check public/js/firebase-client.js && node --check public/js/folder-tree.js && node --check public/js/upload-manager.js && node --check public/js/preview-modal.js && node --check public/js/mimi-ui.js && node --check public/js/runtime-config.js"
+    "lint": "node --check server.js && node --check lib/extractor.js && node --check lib/mimi-agent.js && node --check public/js/app.js && node --check public/js/firebase-client.js && node --check public/js/drive-client.js && node --check public/js/browser-extractor.js && node --check public/js/folder-tree.js && node --check public/js/upload-manager.js && node --check public/js/preview-modal.js && node --check public/js/mimi-ui.js && node --check public/js/runtime-config.js"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

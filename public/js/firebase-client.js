@@ -34,6 +34,7 @@ import {
   ReCaptchaV3Provider,
 } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-app-check.js';
 import { apiUrl } from './runtime-config.js';
+import { downloadDriveBlob } from './drive-client.js';
 
 // Existing Diary75 Firebase public web SDK configuration (overridable via /api/firebase-config)
 const DEFAULT_FIREBASE_CONFIG = {
@@ -75,6 +76,41 @@ export function isWebDownloadUrl(url) {
 
 export function isAndroidLocalUri(url) {
   return typeof url === 'string' && /^(content|file):\/\//i.test(url.trim());
+}
+
+export function inferStorageProvider(resource = {}) {
+  if (resource.storageProvider && ['google_drive', 'firebase_storage', 'url', 'android_local', 'none'].includes(resource.storageProvider)) {
+    return resource.storageProvider;
+  }
+  if (resource.driveFileId) return 'google_drive';
+  if (resource.storagePath) return 'firebase_storage';
+  if (isWebDownloadUrl(resource.urlOrUri)) return 'url';
+  if (isAndroidLocalUri(resource.urlOrUri)) return 'android_local';
+  return 'none';
+}
+
+export function hasCloudBinary(resource = {}) {
+  if (resource.uploadStatus === 'failed' && !resource.driveFileId && !isWebDownloadUrl(resource.urlOrUri)) {
+    return false;
+  }
+  return Boolean(
+    resource.driveFileId ||
+      resource.storagePath ||
+      isWebDownloadUrl(resource.urlOrUri) ||
+      resource.resourceType === 'Note'
+  );
+}
+
+export function isResourceUploadFailedOrMissingBinary(resource = {}) {
+  if (resource.uploadStatus === 'failed' && !resource.driveFileId) return true;
+  const type = resource.resourceType || '';
+  if (type === 'Note' || type === 'Link') return false;
+  return Boolean(
+    !resource.driveFileId &&
+      !resource.storagePath &&
+      !isWebDownloadUrl(resource.urlOrUri) &&
+      !isAndroidLocalUri(resource.urlOrUri)
+  );
 }
 
 export async function initFirebase() {
@@ -171,7 +207,7 @@ export async function signOutUser() {
   await signOut(auth);
 }
 
-// Convert web resource to Android-compatible ResourceItemEntity shape while keeping web fields
+// Convert web resource to Android-compatible ResourceItemEntity shape while preserving unknown Android fields & Drive metadata
 export function toAndroidCompatibleResource(r) {
   const tagsArr = Array.isArray(r.tags)
     ? r.tags
@@ -180,7 +216,10 @@ export function toAndroidCompatibleResource(r) {
         .map((t) => t.trim())
         .filter(Boolean);
 
+  const inferredProvider = inferStorageProvider(r);
+
   return {
+    ...r,
     id: r.id,
     title: r.title || r.fileName || 'Untitled Resource',
     resourceType: r.resourceType || 'Document',
@@ -195,7 +234,11 @@ export function toAndroidCompatibleResource(r) {
     isFavorite: Boolean(r.isFavorite),
     createdAt: Number(r.createdAt) || Date.now(),
     updatedAt: Number(r.updatedAt) || Number(r.createdAt) || Date.now(),
+    storageProvider: inferredProvider,
     storagePath: r.storagePath || '',
+    driveFileId: r.driveFileId || '',
+    driveFolderId: r.driveFolderId || '',
+    driveWebViewLink: r.driveWebViewLink || '',
     fileName: r.fileName || '',
     mimeType: r.mimeType || '',
     fileExtension: r.fileExtension || '',
@@ -220,7 +263,7 @@ export function subscribeDiaryVault(uid, onVaultUpdate, onVaultError) {
       diagnostics.vaultSyncError = '';
 
       if (!snap.exists()) {
-        onVaultUpdate({ resources: [], folders: null, rawPayload: {} });
+        onVaultUpdate({ resources: [], folders: null, driveRootFolderId: '', rawPayload: {} });
         return;
       }
 
@@ -255,6 +298,7 @@ export function subscribeDiaryVault(uid, onVaultUpdate, onVaultError) {
       onVaultUpdate({
         resources: Array.from(dedupedMap.values()),
         folders,
+        driveRootFolderId: parsed.driveRootFolderId || '',
         rawPayload: lastCloudPayload,
       });
     },
@@ -268,7 +312,7 @@ export function subscribeDiaryVault(uid, onVaultUpdate, onVaultError) {
   return vaultUnsub;
 }
 
-export async function saveDiaryVault(uid, resources, folders) {
+export async function saveDiaryVault(uid, resources, folders, extraMeta = {}) {
   if (!db || !uid) throw new Error('Sign in with Google to save to Firestore.');
 
   const cleanResources = resources.map(toAndroidCompatibleResource);
@@ -277,6 +321,7 @@ export async function saveDiaryVault(uid, resources, folders) {
     app: lastCloudPayload.app || 'Diary75',
     schemaVersion: Math.max(Number(lastCloudPayload.schemaVersion) || 5, 5),
     exportedAt: Date.now(),
+    driveRootFolderId: extraMeta.driveRootFolderId || lastCloudPayload.driveRootFolderId || '',
     resources: cleanResources,
     folders: Array.isArray(folders) ? folders : lastCloudPayload.folders || [],
   };
@@ -418,20 +463,36 @@ export function uploadFileWithProgress(uid, storagePath, file, onProgress) {
 }
 
 export async function downloadResourceBlob(resource) {
-  if (resource.storagePath && storage) {
+  if (resource.uploadStatus === 'failed' && !resource.driveFileId) {
+    throw new Error('This upload previously failed before reaching cloud storage. Use "Re-upload to Drive" to attach its file while keeping metadata intact.');
+  }
+
+  const provider = inferStorageProvider(resource);
+
+  if (provider === 'google_drive' && resource.driveFileId) {
+    return await downloadDriveBlob(resource.driveFileId);
+  }
+
+  if (provider === 'firebase_storage' && resource.storagePath && storage) {
     try {
       const sRef = ref(storage, resource.storagePath);
       return await getBlob(sRef);
     } catch (err) {
-      console.warn('Storage SDK getBlob fallback to URL:', err);
+      console.warn('Legacy Firebase Storage SDK getBlob fallback to URL:', err);
     }
   }
-  if (isWebDownloadUrl(resource.urlOrUri)) {
+
+  if (isWebDownloadUrl(resource.urlOrUri) && provider !== 'google_drive') {
     const res = await fetch(resource.urlOrUri);
     if (!res.ok) throw new Error(`HTTP ${res.status} while downloading file`);
     return await res.blob();
   }
-  throw new Error('No accessible cloud file reference (Android local URI or missing storagePath).');
+
+  if (provider === 'android_local') {
+    throw new Error('This file is stored locally on your Android device and has not been synced to Google Drive yet.');
+  }
+
+  throw new Error('No accessible cloud file reference found for this resource.');
 }
 
 export async function deleteStorageFile(storagePath) {
@@ -439,7 +500,7 @@ export async function deleteStorageFile(storagePath) {
   try {
     await deleteObject(ref(storage, storagePath));
   } catch (err) {
-    if (err?.code !== 'storage/object-not-found') {
+    if (!['storage/object-not-found', 'storage/bucket-not-found', 'storage/unknown'].includes(err?.code)) {
       throw err;
     }
   }

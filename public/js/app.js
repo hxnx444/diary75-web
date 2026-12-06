@@ -12,7 +12,27 @@ import {
   isWebDownloadUrl,
   isAndroidLocalUri,
   diagnostics,
+  inferStorageProvider,
+  hasCloudBinary,
+  isResourceUploadFailedOrMissingBinary,
 } from './firebase-client.js';
+import {
+  connectGoogleDrive,
+  disconnectGoogleDrive,
+  subscribeDriveAuth,
+  ensureDiary75RootFolder,
+  ensureDriveFolderForLogicalFolder,
+  renameDriveItem,
+  moveDriveItem,
+  deleteDriveItem,
+  hasValidDriveToken,
+  setCachedRootFolderId,
+  setCustomDriveClientId,
+  getCustomDriveClientId,
+  getDriveDiagnostics,
+  resolveDriveClientId,
+  DriveAuthExpiredError,
+} from './drive-client.js';
 import {
   STARTER_FOLDER_TEMPLATES,
   FOLDER_ICON_CHOICES,
@@ -56,6 +76,10 @@ let selectedResourceIds = new Set();
 let visiblePageLimit = 50;
 let vaultLoadedOnce = false;
 let cloudSaveTimer = null;
+let driveRootFolderId = '';
+let driveBannerDismissed = false;
+let failedBannerDismissed = false;
+let pendingSingleRepairResourceId = null;
 
 // Toast Helper
 function showToast(message, type = 'info') {
@@ -137,7 +161,7 @@ function scheduleVaultSync() {
   if (cloudSaveTimer) clearTimeout(cloudSaveTimer);
   cloudSaveTimer = setTimeout(async () => {
     try {
-      await saveDiaryVault(currentUser.uid, resources, folders);
+      await saveDiaryVault(currentUser.uid, resources, folders, { driveRootFolderId });
       renderSyncBadge();
     } catch (err) {
       showToast(`Cloud sync failed: ${err?.message || 'Unknown error'}`, 'error');
@@ -152,8 +176,76 @@ async function flushVaultSyncNow() {
     clearTimeout(cloudSaveTimer);
     cloudSaveTimer = null;
   }
-  await saveDiaryVault(currentUser.uid, resources, folders);
+  await saveDiaryVault(currentUser.uid, resources, folders, { driveRootFolderId });
   renderSyncBadge();
+}
+
+async function ensureDriveReadyAndRoot() {
+  const resolvedRootId = await ensureDiary75RootFolder(driveRootFolderId);
+  if (resolvedRootId && resolvedRootId !== driveRootFolderId) {
+    driveRootFolderId = resolvedRootId;
+    setCachedRootFolderId(resolvedRootId);
+    if (currentUser) {
+      await flushVaultSyncNow().catch(() => {});
+    }
+  }
+  return driveRootFolderId;
+}
+
+async function ensureDriveFolderReady(folderObj) {
+  const rootId = await ensureDriveReadyAndRoot();
+  const prevId = folderObj.driveFolderId || '';
+  const driveId = await ensureDriveFolderForLogicalFolder(folderObj, folders, rootId);
+  if (driveId && driveId !== prevId && currentUser) {
+    await flushVaultSyncNow().catch(() => {});
+  }
+  return driveId;
+}
+
+async function handleConnectOrReconnectDrive({ silentSuccess = false } = {}) {
+  try {
+    await connectGoogleDrive({
+      prompt: getDriveDiagnostics().state === 'expired' ? '' : 'consent',
+      loginHint: currentUser?.email || '',
+    });
+    driveBannerDismissed = false;
+    await ensureDriveReadyAndRoot();
+    uploadManager.retryAuthPaused();
+    renderDriveUi(getDriveDiagnostics());
+    if (!silentSuccess) {
+      showToast('Google Drive connected! Diary75 Library root folder ready.', 'success');
+    }
+    return true;
+  } catch (err) {
+    showToast(err?.message || 'Google Drive authorization failed.', 'error');
+    renderDriveUi(getDriveDiagnostics());
+    return false;
+  }
+}
+
+function triggerSingleRepairPicker(resource) {
+  if (!resource?.id) return;
+  pendingSingleRepairResourceId = resource.id;
+  const input = document.getElementById('single-repair-input');
+  if (input) {
+    input.value = '';
+    input.click();
+  }
+}
+
+function renderFailedRecoveryBanner() {
+  const banner = document.getElementById('failed-recovery-banner');
+  const textEl = document.getElementById('failed-recovery-text');
+  if (!banner || !textEl) return;
+
+  const failedList = resources.filter((r) => isResourceUploadFailedOrMissingBinary(r));
+  if (failedList.length === 0 || failedBannerDismissed) {
+    banner.style.display = 'none';
+    return;
+  }
+
+  banner.style.display = 'flex';
+  textEl.innerHTML = `<strong>${failedList.length} Failed / Incomplete Upload Record(s) Preserved:</strong> Existing metadata is intact and safe. Select the matching local file(s) to re-upload directly into Google Drive without deleting or duplicating records.`;
 }
 
 // Controllers
@@ -161,7 +253,27 @@ const previewCtrl = createPreviewController({
   getUid: () => currentUser?.uid || null,
   getFolders: () => folders,
   extractedCache,
+  onReconnectDrive: () => handleConnectOrReconnectDrive(),
+  onRepairUploadToDrive: (r) => triggerSingleRepairPicker(r),
   onSaveResource: async (updated) => {
+    const existing = resources.find((r) => r.id === updated.id);
+    if (
+      existing &&
+      updated.folderId !== existing.folderId &&
+      updated.driveFileId &&
+      hasValidDriveToken()
+    ) {
+      const targetFolder = folders.find((f) => f.id === updated.folderId);
+      if (targetFolder) {
+        try {
+          const targetDriveFolderId = await ensureDriveFolderReady(targetFolder);
+          await moveDriveItem(updated.driveFileId, targetDriveFolderId, existing.driveFolderId || '');
+          updated.driveFolderId = targetDriveFolderId;
+        } catch (err) {
+          showToast(`Saved in Firestore, but Drive folder move notice: ${err?.message || 'error'}`, 'info');
+        }
+      }
+    }
     const idx = resources.findIndex((r) => r.id === updated.id);
     if (idx !== -1) resources[idx] = updated;
     else resources.unshift(updated);
@@ -183,6 +295,11 @@ const uploadManager = new UploadQueueManager({
   getUid: () => currentUser?.uid || null,
   getFolder: () => getActiveFolderObject(),
   getExistingResources: () => resources,
+  ensureDriveFolderReady: (folderObj) => ensureDriveFolderReady(folderObj),
+  onDriveAuthRequired: () => {
+    driveBannerDismissed = false;
+    renderDriveUi(getDriveDiagnostics());
+  },
   onItemComplete: async (newRes, extractedText) => {
     if (extractedText) {
       extractedCache.set(newRes.id, {
@@ -220,10 +337,16 @@ const mimiCtrl = createMimiController({
       parentId: parentId || null,
       icon: icon || '📁',
       description: description || '',
+      driveFolderId: '',
       createdAt: now,
       updatedAt: now,
     };
     folders.push(folder);
+    if (hasValidDriveToken()) {
+      await ensureDriveFolderReady(folder).catch((err) => {
+        console.warn('Drive folder sync notice:', err);
+      });
+    }
     if (parentId) expandedFolderIds.add(parentId);
     await flushVaultSyncNow();
     renderAll();
@@ -233,6 +356,11 @@ const mimiCtrl = createMimiController({
     const resObj = resources.find((r) => r.id === resourceId);
     const targetFolder = folders.find((f) => f.id === targetFolderId);
     if (!resObj || !targetFolder) throw new Error('Resource or target folder not found.');
+    if (resObj.driveFileId && hasValidDriveToken()) {
+      const targetDriveFolderId = await ensureDriveFolderReady(targetFolder);
+      await moveDriveItem(resObj.driveFileId, targetDriveFolderId, resObj.driveFolderId || '');
+      resObj.driveFolderId = targetDriveFolderId;
+    }
     resObj.folderId = targetFolder.id;
     resObj.folderName = targetFolder.name;
     resObj.category = targetFolder.name;
@@ -312,7 +440,7 @@ const mimiCtrl = createMimiController({
   onToast: showToast,
 });
 
-// Delete Execution
+// Delete Execution (only invoked after explicit user confirmation)
 async function executeDeleteResources(ids) {
   const idSet = new Set(ids);
   const targets = resources.filter((r) => idSet.has(r.id));
@@ -321,16 +449,32 @@ async function executeDeleteResources(ids) {
     selectedResourceIds.delete(id);
     extractedCache.delete(id);
   }
+  let skippedDriveDeletes = 0;
   if (currentUser) {
     for (const t of targets) {
-      if (t.storagePath) {
+      const provider = inferStorageProvider(t);
+      if (provider === 'google_drive' && t.driveFileId) {
+        if (hasValidDriveToken()) {
+          await deleteDriveItem(t.driveFileId).catch((err) => {
+            console.warn('Google Drive delete warning:', err);
+          });
+        } else {
+          skippedDriveDeletes++;
+        }
+      } else if (provider === 'firebase_storage' && t.storagePath) {
         await deleteStorageFile(t.storagePath).catch((err) => {
-          console.warn('Storage delete warning:', err);
+          console.warn('Legacy Firebase Storage delete warning:', err);
         });
       }
       await deleteResourceRecord(currentUser.uid, t.id);
     }
     await flushVaultSyncNow();
+  }
+  if (skippedDriveDeletes > 0) {
+    showToast(
+      `Removed metadata from Diary75. ${skippedDriveDeletes} file(s) remain in Google Drive because Drive is disconnected.`,
+      'info'
+    );
   }
   renderAll();
 }
@@ -341,15 +485,29 @@ async function executeDeleteFolder(folderId) {
     return;
   }
   const subtreeIds = getDescendantFolderIds(folders, folderId);
+  const folderObj = folders.find((f) => f.id === folderId);
   // Move resources inside deleted folders safely to General instead of destroying user files!
   const generalFolder = folders.find((f) => f.id === 'folder_general') || folders[0];
+  let generalDriveFolderId = '';
+  if (hasValidDriveToken()) {
+    generalDriveFolderId = await ensureDriveFolderReady(generalFolder).catch(() => '');
+  }
   for (const r of resources) {
     if (subtreeIds.has(r.folderId)) {
+      if (r.driveFileId && generalDriveFolderId && hasValidDriveToken()) {
+        await moveDriveItem(r.driveFileId, generalDriveFolderId, r.driveFolderId || '').catch(() => {});
+        r.driveFolderId = generalDriveFolderId;
+      }
       r.folderId = generalFolder.id;
       r.folderName = generalFolder.name;
       r.updatedAt = Date.now();
       if (currentUser) await upsertResourceRecord(currentUser.uid, r);
     }
+  }
+  if (folderObj?.driveFolderId && hasValidDriveToken()) {
+    await deleteDriveItem(folderObj.driveFolderId).catch((err) => {
+      console.warn('Drive folder delete warning:', err);
+    });
   }
   folders = folders.filter((f) => !subtreeIds.has(f.id));
   if (subtreeIds.has(activeFolderId)) {
@@ -359,6 +517,57 @@ async function executeDeleteFolder(folderId) {
   await flushVaultSyncNow();
   renderAll();
   showToast('Folder removed; contained resources were safely moved to General.', 'info');
+}
+
+function renderDriveUi(driveDiag = getDriveDiagnostics()) {
+  const badge = document.getElementById('drive-status-badge');
+  const btn = document.getElementById('drive-auth-btn');
+  const banner = document.getElementById('drive-auth-banner');
+  const bannerText = document.getElementById('drive-auth-banner-text');
+
+  if (badge) {
+    if (driveDiag.connected) {
+      badge.textContent = 'DRIVE: READY';
+      badge.className = 'pixel-badge badge-mint';
+    } else if (driveDiag.state === 'expired') {
+      badge.textContent = 'DRIVE: EXPIRED';
+      badge.className = 'pixel-badge badge-danger';
+    } else {
+      badge.textContent = 'DRIVE: OFF';
+      badge.className = 'pixel-badge badge-lavender';
+    }
+  }
+
+  if (btn) {
+    if (driveDiag.connected) {
+      btn.textContent = '☁ DISCONNECT DRIVE';
+    } else if (driveDiag.state === 'expired') {
+      btn.textContent = '↻ RECONNECT DRIVE';
+    } else {
+      btn.textContent = '☁ CONNECT GOOGLE DRIVE';
+    }
+  }
+
+  if (banner) {
+    const hasPausedUploads = uploadManager.items.some((i) => i.status === 'auth_paused');
+    const needsAttention =
+      currentUser &&
+      !driveDiag.connected &&
+      !driveBannerDismissed &&
+      (driveDiag.state === 'expired' || hasPausedUploads);
+
+    if (needsAttention) {
+      banner.style.display = 'flex';
+      if (bannerText) {
+        bannerText.innerHTML =
+          driveDiag.state === 'expired'
+            ? '<strong>Google Drive Session Expired:</strong> Reconnect Google Drive (<code>drive.file</code>) to resume uploads and access Drive files.'
+            : '<strong>Google Drive Authorization Needed:</strong> Connect Google Drive to upload or access Drive files.';
+      }
+    } else {
+      banner.style.display = 'none';
+    }
+  }
 }
 
 // Rendering
@@ -624,7 +833,7 @@ function renderResourceTable() {
 
   if (filtered.length === 0) {
     const emptyMsg = !currentUser
-      ? 'Sign in with Google to load your synced Diary75 library from Firestore & Firebase Storage.'
+      ? 'Sign in with Google to load your synced Diary75 library from Firestore & Google Drive.'
       : activeViewMode === 'folder'
         ? 'This folder is empty. Drag & drop files above, upload a batch, or create a note.'
         : 'No resources match your current filters.';
@@ -645,13 +854,24 @@ function renderResourceTable() {
         .map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`)
         .join('');
 
+      const provider = inferStorageProvider(r);
+      const providerBadge =
+        provider === 'google_drive'
+          ? '<span class="pixel-badge badge-mint" style="font-size:8px;" title="Stored in Google Drive (drive.file)">DRIVE</span>'
+          : provider === 'firebase_storage'
+            ? '<span class="pixel-badge badge-lavender" style="font-size:8px;" title="Legacy Firebase Storage reference">LEGACY</span>'
+            : '';
+
+      const isFailedUpload = isResourceUploadFailedOrMissingBinary(r);
       const extStatus = r.extractionStatus || (r.resourceType === 'Note' ? 'extracted' : 'none');
       const statusBadge =
-        extStatus === 'extracted'
-          ? '<span class="pixel-badge badge-mint" style="font-size:8.5px;" title="Text content indexed for Mimi">INDEXED</span>'
-          : extStatus === 'failed'
-            ? '<span class="pixel-badge badge-danger" style="font-size:8.5px;" title="Extraction failed">NO TEXT</span>'
-            : '<span class="pixel-badge badge-lavender" style="font-size:8.5px;" title="Metadata available">META</span>';
+        isFailedUpload
+          ? '<span class="pixel-badge badge-danger" style="font-size:8.5px;" title="Previous upload failed; metadata preserved">UPLOAD FAILED</span>'
+          : extStatus === 'extracted'
+            ? '<span class="pixel-badge badge-mint" style="font-size:8.5px;" title="Text content indexed for Mimi">INDEXED</span>'
+            : extStatus === 'failed'
+              ? '<span class="pixel-badge badge-danger" style="font-size:8.5px;" title="Extraction failed">NO TEXT</span>'
+              : '<span class="pixel-badge badge-lavender" style="font-size:8.5px;" title="Metadata available">META</span>';
 
       const uriNotice = isAndroidLocalUri(r.urlOrUri)
         ? `<div style="font-size:10.5px; color:var(--ink-secondary);">📱 Android device URI (sync binary from Android to preview)</div>`
@@ -661,9 +881,10 @@ function renderResourceTable() {
         <tr>
           <td><input type="checkbox" data-select-res="${escapeHtml(r.id)}" ${checked}></td>
           <td>
-            <div style="font-weight:700; display:flex; align-items:center; gap:6px; cursor:pointer;" data-preview-res="${escapeHtml(r.id)}">
+            <div style="font-weight:700; display:flex; align-items:center; gap:6px; cursor:pointer; flex-wrap:wrap;" data-preview-res="${escapeHtml(r.id)}">
               <span>${r.isFavorite ? '⭐' : '📄'}</span>
               <span>${escapeHtml(r.title)}</span>
+              ${providerBadge}
               ${statusBadge}
             </div>
             ${r.fileName && r.fileName !== r.title ? `<div style="font-size:11px; color:var(--ink-secondary);">${escapeHtml(r.fileName)}</div>` : ''}
@@ -678,6 +899,11 @@ function renderResourceTable() {
           </td>
           <td style="text-align:right; white-space:nowrap;">
             <div style="display:inline-flex; gap:4px;">
+              ${
+                isFailedUpload
+                  ? `<button class="pixel-btn pixel-btn-pink" style="padding:3px 7px; font-size:10px;" data-repair-res="${escapeHtml(r.id)}" title="Re-upload file to Google Drive preserving this record">☁ FIX / DRIVE</button>`
+                  : ''
+              }
               <button class="pixel-btn" style="padding:3px 7px; font-size:10px;" data-preview-res="${escapeHtml(r.id)}">OPEN</button>
               <button class="pixel-btn" style="padding:3px 7px; font-size:10px;" data-fav-res="${escapeHtml(r.id)}">${r.isFavorite ? '★' : '☆'}</button>
               <button class="pixel-btn" style="padding:3px 7px; font-size:10px; color:var(--danger); border-color:var(--danger);" data-del-res="${escapeHtml(r.id)}">DEL</button>
@@ -709,6 +935,13 @@ function renderResourceTable() {
     });
   });
 
+  tbody.querySelectorAll('[data-repair-res]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const r = resources.find((item) => item.id === btn.dataset.repairRes);
+      if (r) triggerSingleRepairPicker(r);
+    });
+  });
+
   tbody.querySelectorAll('[data-fav-res]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const r = resources.find((item) => item.id === btn.dataset.favRes);
@@ -725,7 +958,7 @@ function renderResourceTable() {
     btn.addEventListener('click', async () => {
       const r = resources.find((item) => item.id === btn.dataset.delRes);
       if (!r) return;
-      const ok = await openConfirmDialog('Delete Resource?', `Delete "${r.title}" from Firestore and Firebase Storage?`);
+      const ok = await openConfirmDialog('Delete Resource?', `Delete "${r.title}" from Firestore and its cloud binary?`);
       if (ok) await executeDeleteResources([r.id]);
     });
   });
@@ -749,7 +982,7 @@ function renderUploadQueue(items, summary) {
 
   listEl.innerHTML = items
     .map((item) => {
-      const statusLabel = item.status.replace('_', ' ').toUpperCase();
+      const statusLabel = item.status === 'auth_paused' ? 'DRIVE AUTH NEEDED' : item.status.replace('_', ' ').toUpperCase();
       return `
       <div class="queue-item">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
@@ -759,11 +992,16 @@ function renderUploadQueue(items, summary) {
             <span style="font-size:11px; color:var(--ink-secondary); margin-left:6px;">${formatBytes(item.sizeBytes)} → 📁 ${escapeHtml(item.folder.name)}</span>
           </div>
           <div style="display:flex; gap:5px; align-items:center;">
-            <span class="pixel-badge ${item.status === 'completed' ? 'badge-mint' : item.status === 'failed' ? 'badge-danger' : 'badge-lavender'}" style="font-size:8.5px;">${statusLabel}</span>
+            <span class="pixel-badge ${item.status === 'completed' ? 'badge-mint' : (item.status === 'failed' || item.status === 'auth_paused') ? 'badge-danger' : 'badge-lavender'}" style="font-size:8.5px;">${statusLabel}</span>
             ${
               item.isDuplicatePrompt
                 ? `<button class="pixel-btn pixel-btn-pink" style="padding:2px 6px; font-size:10px;" data-dup-version="${escapeHtml(item.id)}">UPLOAD NEW VERSION</button>
                    <button class="pixel-btn" style="padding:2px 6px; font-size:10px;" data-dup-skip="${escapeHtml(item.id)}">SKIP</button>`
+                : ''
+            }
+            ${
+              item.status === 'auth_paused'
+                ? `<button class="pixel-btn pixel-btn-pink" style="padding:2px 6px; font-size:10px;" data-connect-resume-uq="${escapeHtml(item.id)}">CONNECT DRIVE &amp; RESUME</button>`
                 : ''
             }
             ${
@@ -772,7 +1010,7 @@ function renderUploadQueue(items, summary) {
                 : ''
             }
             ${
-              item.status === 'pending' || item.status === 'uploading'
+              item.status === 'pending' || item.status === 'uploading' || item.status === 'auth_paused'
                 ? `<button class="pixel-btn" style="padding:2px 6px; font-size:10px;" data-cancel-uq="${escapeHtml(item.id)}">CANCEL</button>`
                 : ''
             }
@@ -784,6 +1022,10 @@ function renderUploadQueue(items, summary) {
     `;
     })
     .join('');
+
+  listEl.querySelectorAll('[data-connect-resume-uq]').forEach((btn) => {
+    btn.addEventListener('click', () => handleConnectOrReconnectDrive());
+  });
 
   listEl.querySelectorAll('[data-dup-version]').forEach((btn) => {
     btn.addEventListener('click', () => uploadManager.approveDuplicateAsNewVersion(btn.dataset.dupVersion));
@@ -801,6 +1043,7 @@ function renderUploadQueue(items, summary) {
 
 function renderAll() {
   renderSyncBadge();
+  renderFailedRecoveryBanner();
   renderFolderTree();
   renderBreadcrumbsAndSubfolders();
   renderResourceTable();
@@ -828,7 +1071,7 @@ function switchView(viewMode) {
     libSec.style.display = 'block';
     mimiSec.style.display = 'none';
     const titles = {
-      all: ['ALL RESOURCES', 'Synced in real-time with Diary75 Android & Firebase Storage'],
+      all: ['ALL RESOURCES', 'Synced with Diary75 Android, Firestore & Google Drive'],
       favorites: ['FAVORITE RESOURCES', 'Starred study materials and key references'],
       recent: ['RECENTLY ADDED', 'Uploaded or created in the last 7 days'],
       modified: ['RECENTLY MODIFIED', 'Updated in the last 7 days'],
@@ -908,6 +1151,10 @@ async function saveFolderModal() {
         showToast('Cannot move a folder inside itself or its descendant.', 'error');
         return;
       }
+      const prevName = f.name;
+      const prevParentId = f.parentId || null;
+      const oldParentObj = prevParentId ? folders.find((item) => item.id === prevParentId) : null;
+
       f.name = name;
       f.description = description;
       f.icon = icon;
@@ -916,6 +1163,25 @@ async function saveFolderModal() {
       // Keep Android folderName updated on direct child resources
       for (const r of resources) {
         if (r.folderId === f.id) r.folderName = f.name;
+      }
+
+      if (f.driveFolderId && hasValidDriveToken()) {
+        if (prevName !== f.name) {
+          await renameDriveItem(f.driveFolderId, f.name).catch((err) => {
+            console.warn('Drive folder rename notice:', err);
+          });
+        }
+        if (prevParentId !== f.parentId) {
+          try {
+            const rootId = await ensureDriveReadyAndRoot();
+            const newParentDriveId = f.parentId
+              ? await ensureDriveFolderReady(folders.find((item) => item.id === f.parentId))
+              : rootId;
+            await moveDriveItem(f.driveFolderId, newParentDriveId, oldParentObj?.driveFolderId || '');
+          } catch (err) {
+            console.warn('Drive folder move notice:', err);
+          }
+        }
       }
     }
   } else {
@@ -926,10 +1192,16 @@ async function saveFolderModal() {
       parentId,
       icon,
       description,
+      driveFolderId: '',
       createdAt: now,
       updatedAt: now,
     };
     folders.push(folder);
+    if (hasValidDriveToken()) {
+      await ensureDriveFolderReady(folder).catch((err) => {
+        console.warn('Drive folder creation notice:', err);
+      });
+    }
     if (parentId) expandedFolderIds.add(parentId);
     activeFolderId = folder.id;
     activeViewMode = 'folder';
@@ -1060,17 +1332,27 @@ async function saveNoteOrLink() {
 }
 
 // Diagnostics Modal
-function openDiagnosticsModal() {
+async function openDiagnosticsModal() {
   const modal = document.getElementById('diag-modal');
   const body = document.getElementById('diag-modal-body');
   const mimiStat = mimiCtrl.getStatus();
+  const driveDiag = getDriveDiagnostics();
+  const resolvedDriveClientId = (await resolveDriveClientId()) || driveDiag.clientId || '';
+  const customDriveClientId = getCustomDriveClientId();
   const backendBase = getBackendBaseUrl();
+
+  const driveSummary = driveDiag.connected
+    ? `Connected (drive.file)${driveRootFolderId ? ` • Root Folder: ${driveRootFolderId}` : ''}`
+    : driveDiag.state === 'expired'
+      ? 'Token Expired — Reconnect Drive'
+      : 'Not Connected (Separate from Firebase Sign-In)';
 
   const rows = [
     ['Firebase Project', diagnostics.projectId, diagnostics.firebaseInitialized],
     ['Firestore Database ID', diagnostics.databaseId, diagnostics.firebaseInitialized],
     ['Google Authentication', currentUser ? `Signed in as ${currentUser.email}` : (diagnostics.authError || 'Not signed in'), Boolean(currentUser)],
     ['Vault Real-Time Sync', diagnostics.vaultSyncError || diagnostics.vaultSyncStatus, diagnostics.vaultSyncStatus === 'connected'],
+    ['Google Drive Storage (drive.file)', driveSummary, driveDiag.connected],
     ['Mimi Gemini Runtime', mimiStat.configured ? `Active (${mimiStat.model})` : (mimiStat.reason === 'STATIC_HOSTING' ? 'Static mode (connect Node.js backend URL below)' : 'GEMINI_API_KEY missing on backend'), mimiStat.configured],
     ['Firebase App Check', diagnostics.appCheckInitialized ? 'Configured' : 'Optional (FIREBASE_APP_CHECK_SITE_KEY not set)', diagnostics.appCheckInitialized],
   ];
@@ -1084,13 +1366,29 @@ function openDiagnosticsModal() {
         </div>`
       : '';
 
+  const driveConfigHtml = `
+    <div class="pixel-card" style="background:var(--cream); margin-top:6px;">
+      <div style="font-family:var(--font-accent); font-size:10px; color:var(--deep-cherry); margin-bottom:4px;">
+        GOOGLE DRIVE OAUTH CLIENT ID (PUBLIC)
+      </div>
+      <div style="font-size:11.5px; color:var(--ink-secondary); margin-bottom:6px;">
+        Active Client ID: <code>${escapeHtml(resolvedDriveClientId || 'Not configured')}</code><br>
+        Note: AI Studio provisioned Drive OAuth on project <code>794066296786</code>. For Android &amp; Web to share the same <code>drive.file</code> access on existing files, set a Web OAuth Client ID from Firebase project <code>gen-lang-client-0165446574</code> (project # <code>720853656784</code>) here or via <code>DRIVE_OAUTH_CLIENT_ID</code>.
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <input type="text" id="diag-drive-client-id" class="pixel-input" style="flex:1; min-width:200px;" placeholder="720853656784-xxxx.apps.googleusercontent.com" value="${escapeHtml(customDriveClientId || '')}">
+        <button class="pixel-btn pixel-btn-pink" id="diag-save-drive-client-btn">SAVE CLIENT ID</button>
+      </div>
+    </div>
+  `;
+
   const backendConfigHtml = `
     <div class="pixel-card" style="background:var(--cream); margin-top:6px;">
       <div style="font-family:var(--font-accent); font-size:10px; color:var(--deep-cherry); margin-bottom:4px;">
         SEPARATE NODE.JS BACKEND URL (${isGitHubPages() ? 'GITHUB PAGES STATIC MODE' : 'OPTIONAL OVERRIDE'})
       </div>
       <div style="font-size:11.5px; color:var(--ink-secondary); margin-bottom:6px;">
-        GitHub Pages serves static files only. To enable Mimi AI &amp; PDF/Office parsing from GitHub Pages, deploy <code>server.js</code> to a free Node host (e.g. Render/Railway) and enter its URL here (never enter API keys in the browser).
+        GitHub Pages serves static files only. Drive uploads/downloads and document text extraction work directly in the browser; to enable Mimi AI chat from GitHub Pages, host <code>server.js</code> and enter its URL here (never enter API keys in the browser).
       </div>
       <div style="display:flex; gap:6px; flex-wrap:wrap;">
         <input type="url" id="diag-backend-url" class="pixel-input" style="flex:1; min-width:200px;" placeholder="https://your-diary75-backend.onrender.com" value="${escapeHtml(backendBase || '')}">
@@ -1106,14 +1404,22 @@ function openDiagnosticsModal() {
         <div class="memory-item">
           <div>
             <div style="font-family:var(--font-accent); font-size:10px; color:var(--deep-cherry);">${escapeHtml(k)}</div>
-            <div style="font-size:12.5px;">${escapeHtml(String(v))}</div>
+            <div style="font-size:12.5px; word-break:break-word;">${escapeHtml(String(v))}</div>
           </div>
           <span class="pixel-badge ${ok ? 'badge-mint' : 'badge-danger'}">${ok ? 'OK' : 'CHECK'}</span>
         </div>`
       )
       .join('') +
+    driveConfigHtml +
     backendConfigHtml +
     warningsHtml;
+
+  document.getElementById('diag-save-drive-client-btn')?.addEventListener('click', () => {
+    const val = document.getElementById('diag-drive-client-id')?.value || '';
+    setCustomDriveClientId(val);
+    openDiagnosticsModal();
+    showToast(val.trim() ? 'Drive OAuth Client ID override saved. Click Connect Drive to authorize.' : 'Cleared Drive OAuth Client ID override.', 'success');
+  });
 
   document.getElementById('diag-save-backend-btn')?.addEventListener('click', async () => {
     const val = document.getElementById('diag-backend-url')?.value || '';
@@ -1184,6 +1490,10 @@ window.addEventListener('DOMContentLoaded', async () => {
   await mimiCtrl.checkServerStatus();
   mimiCtrl.bindUiEvents();
 
+  subscribeDriveAuth((driveDiag) => {
+    renderDriveUi(driveDiag);
+  });
+
   subscribeAuth(async (user) => {
     currentUser = user;
     if (user) {
@@ -1193,6 +1503,10 @@ window.addEventListener('DOMContentLoaded', async () => {
         (vault) => {
           resources = vault.resources;
           folders = ensureFolderIntegrity(vault.folders, resources);
+          if (vault.driveRootFolderId) {
+            driveRootFolderId = vault.driveRootFolderId;
+            setCachedRootFolderId(driveRootFolderId);
+          }
           vaultLoadedOnce = true;
           renderAll();
         },
@@ -1205,15 +1519,39 @@ window.addEventListener('DOMContentLoaded', async () => {
     } else {
       resources = [];
       folders = createDefaultBaseFolders();
+      driveRootFolderId = '';
+      disconnectGoogleDrive();
       extractedCache.clear();
       await mimiCtrl.loadUserMimiState();
       renderAll();
     }
   });
 
-  // Wire Auth Button
+  // Wire Auth & Explicit Drive Connect Buttons
+  document.getElementById('drive-auth-btn')?.addEventListener('click', async () => {
+    if (hasValidDriveToken()) {
+      disconnectGoogleDrive();
+      showToast('Disconnected Google Drive (in-memory session cleared).', 'info');
+    } else {
+      await handleConnectOrReconnectDrive();
+    }
+  });
+  document.getElementById('drive-status-badge')?.addEventListener('click', () => {
+    if (!hasValidDriveToken()) {
+      handleConnectOrReconnectDrive();
+    } else {
+      openDiagnosticsModal();
+    }
+  });
+  document.getElementById('drive-banner-connect-btn')?.addEventListener('click', () => handleConnectOrReconnectDrive());
+  document.getElementById('drive-banner-dismiss-btn')?.addEventListener('click', () => {
+    driveBannerDismissed = true;
+    renderDriveUi(getDriveDiagnostics());
+  });
+
   document.getElementById('auth-btn')?.addEventListener('click', async () => {
     if (currentUser) {
+      disconnectGoogleDrive();
       await signOutUser();
       showToast('Signed out cleanly.', 'info');
     } else {
@@ -1302,8 +1640,18 @@ window.addEventListener('DOMContentLoaded', async () => {
     const targetId = document.getElementById('bulk-move-folder')?.value;
     const targetFolder = folders.find((f) => f.id === targetId);
     if (!targetFolder) return;
+    let targetDriveFolderId = '';
+    if (hasValidDriveToken()) {
+      targetDriveFolderId = await ensureDriveFolderReady(targetFolder).catch(() => '');
+    }
     for (const r of resources) {
       if (selectedResourceIds.has(r.id)) {
+        if (r.driveFileId && targetDriveFolderId && hasValidDriveToken()) {
+          await moveDriveItem(r.driveFileId, targetDriveFolderId, r.driveFolderId || '').catch((err) => {
+            console.warn('Bulk Drive move notice:', err);
+          });
+          r.driveFolderId = targetDriveFolderId;
+        }
         r.folderId = targetFolder.id;
         r.folderName = targetFolder.name;
         r.updatedAt = Date.now();
@@ -1319,7 +1667,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('bulk-delete-btn')?.addEventListener('click', async () => {
     const count = selectedResourceIds.size;
     if (count === 0) return;
-    const ok = await openConfirmDialog('Bulk Delete Resources?', `Delete ${count} selected resource(s) permanently from Firestore & Storage?`);
+    const ok = await openConfirmDialog('Bulk Delete Resources?', `Delete ${count} selected resource(s) permanently from Firestore and their cloud files?`);
     if (ok) {
       await executeDeleteResources(Array.from(selectedResourceIds));
       showToast(`Deleted ${count} resource(s).`, 'info');
@@ -1327,7 +1675,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
 
   document.getElementById('bulk-download-btn')?.addEventListener('click', async () => {
-    const selected = resources.filter((r) => selectedResourceIds.has(r.id) && (r.storagePath || isWebDownloadUrl(r.urlOrUri)));
+    const selected = resources.filter((r) => selectedResourceIds.has(r.id) && hasCloudBinary(r) && r.resourceType !== 'Note');
     if (selected.length === 0) {
       showToast('No downloadable cloud files in selection.', 'info');
       return;
@@ -1387,6 +1735,59 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
 
   document.getElementById('clear-queue-btn')?.addEventListener('click', () => uploadManager.clearCompleted());
+
+  document.getElementById('failed-recovery-dismiss-btn')?.addEventListener('click', () => {
+    failedBannerDismissed = true;
+    renderFailedRecoveryBanner();
+  });
+
+  document.getElementById('single-repair-input')?.addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    const targetId = pendingSingleRepairResourceId;
+    pendingSingleRepairResourceId = null;
+    e.target.value = '';
+    if (!file || !targetId) return;
+    const resObj = resources.find((r) => r.id === targetId);
+    if (!resObj) return;
+    const folderObj = folders.find((f) => f.id === resObj.folderId) || getActiveFolderObject();
+    uploadManager.enqueueRepairUpload(file, resObj, folderObj);
+  });
+
+  document.getElementById('batch-repair-input')?.addEventListener('change', (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    const failedCandidates = resources.filter((r) => isResourceUploadFailedOrMissingBinary(r));
+    let matchedCount = 0;
+    const unmatchedFiles = [];
+
+    for (const file of files) {
+      const lowFile = file.name.toLowerCase();
+      const baseNoExt = lowFile.replace(/\.[^.]+$/, '');
+      const match = failedCandidates.find((r) => {
+        const rf = (r.fileName || '').toLowerCase();
+        const rt = (r.title || '').toLowerCase();
+        return rf === lowFile || rt === baseNoExt || rt === lowFile;
+      });
+      if (match) {
+        const folderObj = folders.find((f) => f.id === match.folderId) || getActiveFolderObject();
+        uploadManager.enqueueRepairUpload(file, match, folderObj);
+        matchedCount++;
+      } else {
+        unmatchedFiles.push(file);
+      }
+    }
+
+    if (matchedCount > 0) {
+      showToast(`Matched ${matchedCount} failed record(s) for in-place Google Drive recovery.`, 'success');
+    }
+    if (unmatchedFiles.length > 0) {
+      showToast(
+        `${unmatchedFiles.length} file(s) did not match a failed record filename — use "+ UPLOAD FILES" to add new resources.`,
+        'info'
+      );
+    }
+  });
 
   // Preview, Memory, Diagnostics, Attach Modals
   document.getElementById('preview-close-btn')?.addEventListener('click', () => previewCtrl.closePreview());

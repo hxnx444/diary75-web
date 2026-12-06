@@ -1,9 +1,13 @@
 import {
-  uploadFileWithProgress,
   saveExtractedContent,
   upsertResourceRecord,
 } from './firebase-client.js';
-import { apiUrl } from './runtime-config.js';
+import {
+  uploadFileToDriveResumable,
+  hasValidDriveToken,
+  DriveAuthExpiredError,
+} from './drive-client.js';
+import { extractDocumentContentClientFirst } from './browser-extractor.js';
 
 export const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25MB
 
@@ -54,59 +58,25 @@ export function validateFile(file) {
   return { valid: true };
 }
 
-const PLAIN_TEXT_EXTS = new Set([
-  'txt', 'md', 'markdown', 'csv', 'json', 'log', 'yaml', 'yml', 'py', 'js', 'ts', 'html', 'css', 'xml',
-]);
-
 export async function extractFileViaServer(file) {
-  const endpoint = apiUrl('/api/extract');
-  const ext = getExtension(file.name);
-
-  if (!endpoint) {
-    if (PLAIN_TEXT_EXTS.has(ext) || (file.type || '').startsWith('text/')) {
-      try {
-        const text = (await file.text()).trim();
-        return {
-          status: text ? 'extracted' : 'downloaded',
-          text: text.slice(0, 200000),
-          error: text ? '' : 'Text file is empty.',
-          meta: { charCount: text.length, clientExtracted: true },
-        };
-      } catch (err) {
-        return { status: 'downloaded', text: '', error: err?.message || 'Could not read text file.', meta: {} };
-      }
-    }
-    return {
-      status: 'downloaded',
-      text: '',
-      error: 'Uploaded to Firebase Storage. PDF/Office text extraction requires a connected Node.js backend (server.js).',
-      meta: {},
-    };
-  }
-
-  const formData = new FormData();
-  formData.append('file', file, file.name);
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    body: formData,
-  });
-  if (!res.ok) {
-    const errPayload = await res.json().catch(() => ({}));
-    return {
-      status: 'failed',
-      text: '',
-      error: errPayload.error || `Server extraction returned HTTP ${res.status}`,
-      meta: {},
-    };
-  }
-  return await res.json();
+  return await extractDocumentContentClientFirst(file);
 }
 
 export class UploadQueueManager {
-  constructor({ getUid, getFolder, getExistingResources, onItemComplete, onQueueChange }) {
+  constructor({
+    getUid,
+    getFolder,
+    getExistingResources,
+    ensureDriveFolderReady,
+    onDriveAuthRequired,
+    onItemComplete,
+    onQueueChange,
+  }) {
     this.getUid = getUid;
     this.getFolder = getFolder;
     this.getExistingResources = getExistingResources;
+    this.ensureDriveFolderReady = ensureDriveFolderReady;
+    this.onDriveAuthRequired = onDriveAuthRequired;
     this.onItemComplete = onItemComplete;
     this.onQueueChange = onQueueChange;
     this.items = [];
@@ -162,12 +132,13 @@ export class UploadQueueManager {
         sizeBytes: file.size,
         folder: targetFolder,
         tags,
-        status, // pending | duplicate_hold | uploading | extracting | completed | failed | cancelled
+        status, // pending | duplicate_hold | auth_paused | uploading | extracting | completed | failed | cancelled
         progress: 0,
         error,
         isDuplicatePrompt,
         resourceId: `res_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        storagePath: '',
+        driveFileId: '',
+        driveFolderId: '',
         uploadTask: null,
         versionLabel: '',
       };
@@ -178,6 +149,48 @@ export class UploadQueueManager {
     this.notify();
     this.processNext();
     return added;
+  }
+
+  enqueueRepairUpload(file, existingResource, targetFolder) {
+    if (!file || !existingResource?.id) return null;
+    const validation = validateFile(file);
+    const ext = getExtension(file.name);
+    const folder = targetFolder || {
+      id: existingResource.folderId || 'folder_general',
+      name: existingResource.folderName || 'General',
+    };
+
+    const existingQueueItem = this.items.find(
+      (i) => i.resourceId === existingResource.id && (i.status === 'pending' || i.status === 'uploading' || i.status === 'extracting')
+    );
+    if (existingQueueItem) return existingQueueItem;
+
+    const item = {
+      id: `uq_fix_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      file,
+      fileName: file.name,
+      fileType: existingResource.resourceType || inferResourceType(file.name, file.type),
+      mimeType: file.type || existingResource.mimeType || 'application/octet-stream',
+      fileExtension: ext || existingResource.fileExtension || '',
+      sizeBytes: file.size,
+      folder,
+      tags: Array.isArray(existingResource.tags) ? existingResource.tags : [],
+      status: validation.valid ? 'pending' : 'failed',
+      progress: 0,
+      error: validation.valid ? '' : validation.reason,
+      isDuplicatePrompt: false,
+      isRepair: true,
+      existingResource,
+      resourceId: existingResource.id,
+      driveFileId: '',
+      driveFolderId: '',
+      uploadTask: null,
+      versionLabel: '',
+    };
+    this.items.push(item);
+    this.notify();
+    this.processNext();
+    return item;
   }
 
   approveDuplicateAsNewVersion(itemId) {
@@ -207,7 +220,12 @@ export class UploadQueueManager {
         console.warn('Cancel upload task warning:', e);
       }
     }
-    if (item.status === 'pending' || item.status === 'uploading' || item.status === 'duplicate_hold') {
+    if (
+      item.status === 'pending' ||
+      item.status === 'uploading' ||
+      item.status === 'duplicate_hold' ||
+      item.status === 'auth_paused'
+    ) {
       item.status = 'cancelled';
       item.error = 'Upload cancelled.';
       this.notify();
@@ -216,7 +234,7 @@ export class UploadQueueManager {
 
   retryItem(itemId) {
     const item = this.items.find((i) => i.id === itemId);
-    if (!item || (item.status !== 'failed' && item.status !== 'cancelled')) return;
+    if (!item || (item.status !== 'failed' && item.status !== 'cancelled' && item.status !== 'auth_paused')) return;
     const validation = validateFile(item.file);
     if (!validation.valid) {
       item.error = validation.reason;
@@ -230,6 +248,22 @@ export class UploadQueueManager {
     this.processNext();
   }
 
+  retryAuthPaused() {
+    let changed = false;
+    for (const item of this.items) {
+      if (item.status === 'auth_paused') {
+        item.status = 'pending';
+        item.progress = 0;
+        item.error = '';
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.notify();
+      this.processNext();
+    }
+  }
+
   clearCompleted() {
     this.items = this.items.filter((i) => i.status !== 'completed' && i.status !== 'cancelled');
     this.notify();
@@ -240,7 +274,12 @@ export class UploadQueueManager {
     const completed = this.items.filter((i) => i.status === 'completed').length;
     const failed = this.items.filter((i) => i.status === 'failed').length;
     const pending = this.items.filter(
-      (i) => i.status === 'pending' || i.status === 'uploading' || i.status === 'extracting' || i.status === 'duplicate_hold'
+      (i) =>
+        i.status === 'pending' ||
+        i.status === 'uploading' ||
+        i.status === 'extracting' ||
+        i.status === 'duplicate_hold' ||
+        i.status === 'auth_paused'
     ).length;
     const overallProgress =
       total === 0
@@ -267,7 +306,16 @@ export class UploadQueueManager {
     const uid = this.getUid();
     if (!uid) {
       item.status = 'failed';
-      item.error = 'Sign in with Google before uploading files to Firebase Storage.';
+      item.error = 'Sign in with Google first to save metadata to Firestore.';
+      this.notify();
+      this.processNext();
+      return;
+    }
+
+    if (!hasValidDriveToken()) {
+      item.status = 'auth_paused';
+      item.error = 'Google Drive authorization required or expired. Connect Drive to resume this upload.';
+      this.onDriveAuthRequired?.();
       this.notify();
       this.processNext();
       return;
@@ -278,32 +326,37 @@ export class UploadQueueManager {
     item.progress = 0;
     this.notify();
 
-    // Use deterministic storagePath per item.resourceId so retries never orphan or duplicate records
-    const safeName = item.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
-    item.storagePath = `users/${uid}/resources/${item.resourceId}_${safeName}`;
-
     try {
-      const { task, promise } = uploadFileWithProgress(uid, item.storagePath, item.file, (pct) => {
-        item.progress = pct;
-        this.notify();
+      const targetDriveFolderId = await this.ensureDriveFolderReady(item.folder);
+      const { cancel, promise } = uploadFileToDriveResumable({
+        file: item.file,
+        fileName: item.fileName,
+        mimeType: item.mimeType,
+        parentDriveId: targetDriveFolderId,
+        resourceId: item.resourceId,
+        onProgress: (pct) => {
+          item.progress = pct;
+          this.notify();
+        },
       });
-      item.uploadTask = task;
+      item.uploadTask = { cancel };
 
-      const { downloadUrl } = await promise;
+      const driveResult = await promise;
       item.uploadTask = null;
+      item.driveFileId = driveResult.driveFileId;
+      item.driveFolderId = driveResult.driveFolderId || targetDriveFolderId;
       item.progress = 100;
       item.status = 'extracting';
       this.notify();
 
-      // Real server-side document extraction after binary upload succeeds
       let extractRes = { status: 'downloaded', text: '', error: '', meta: {} };
       try {
-        extractRes = await extractFileViaServer(item.file);
+        extractRes = await extractDocumentContentClientFirst(item.file);
       } catch (err) {
         extractRes = {
           status: 'downloaded',
           text: '',
-          error: err?.message || 'Extraction request failed.',
+          error: err?.message || 'Document extraction failed.',
           meta: {},
         };
       }
@@ -316,28 +369,36 @@ export class UploadQueueManager {
 
       const now = Date.now();
       const baseTitle = item.fileName.replace(/\.[^.]+$/, '') || item.fileName;
+      const baseExisting = item.isRepair && item.existingResource ? item.existingResource : null;
+      const extractedSnippet =
+        extractRes.status === 'extracted' && extractRes.text
+          ? extractRes.text.slice(0, 220).replace(/\s+/g, ' ') + (extractRes.text.length > 220 ? '...' : '')
+          : '';
+
       const newResource = {
+        ...(baseExisting || {}),
         id: item.resourceId,
-        title: baseTitle + item.versionLabel,
+        title: baseExisting ? baseExisting.title : baseTitle + item.versionLabel,
         fileName: item.fileName,
-        resourceType: item.fileType,
+        resourceType: baseExisting ? baseExisting.resourceType || item.fileType : item.fileType,
         mimeType: item.mimeType,
         fileExtension: item.fileExtension,
-        sizeBytes: item.sizeBytes,
-        category: item.folder.name,
+        sizeBytes: driveResult.sizeBytes || item.sizeBytes,
+        category: baseExisting ? baseExisting.category || item.folder.name : item.folder.name,
         folderId: item.folder.id,
         folderName: item.folder.name,
-        tagsCsv: item.tags.join(','),
-        tags: item.tags,
-        urlOrUri: downloadUrl,
-        storagePath: item.storagePath,
-        summaryNotes:
-          extractRes.status === 'extracted' && extractRes.text
-            ? extractRes.text.slice(0, 220).replace(/\s+/g, ' ') + (extractRes.text.length > 220 ? '...' : '')
-            : '',
-        allowMimiAccess: true,
-        isFavorite: false,
-        createdAt: now,
+        tagsCsv: (baseExisting?.tags || item.tags).join(','),
+        tags: baseExisting?.tags || item.tags,
+        storageProvider: 'google_drive',
+        driveFileId: driveResult.driveFileId,
+        driveFolderId: item.driveFolderId,
+        driveWebViewLink: driveResult.webViewLink || '',
+        urlOrUri: driveResult.webViewLink || '',
+        storagePath: '',
+        summaryNotes: baseExisting?.summaryNotes || extractedSnippet,
+        allowMimiAccess: baseExisting ? baseExisting.allowMimiAccess !== false : true,
+        isFavorite: Boolean(baseExisting?.isFavorite),
+        createdAt: baseExisting ? Number(baseExisting.createdAt) || now : now,
         updatedAt: now,
         uploadStatus: 'completed',
         extractionStatus: extractRes.status || 'downloaded',
@@ -350,12 +411,16 @@ export class UploadQueueManager {
       await this.onItemComplete?.(newResource, extractRes.text || '');
     } catch (err) {
       item.uploadTask = null;
-      if (err?.code === 'storage/canceled') {
+      if (err?.code === 'drive/canceled') {
         item.status = 'cancelled';
         item.error = 'Upload cancelled.';
+      } else if (err instanceof DriveAuthExpiredError || err?.code === 'DRIVE_AUTH_EXPIRED') {
+        item.status = 'auth_paused';
+        item.error = err.message || 'Google Drive session expired. Reconnect Drive and resume.';
+        this.onDriveAuthRequired?.();
       } else {
         item.status = 'failed';
-        item.error = err?.message || 'Upload failed.';
+        item.error = err?.message || 'Google Drive upload failed.';
       }
     } finally {
       this.activeCount--;

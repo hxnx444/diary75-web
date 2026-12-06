@@ -12,9 +12,12 @@ import {
   downloadResourceBlob,
   saveExtractedContent,
   isWebDownloadUrl,
+  hasCloudBinary,
+  inferStorageProvider,
 } from './firebase-client.js';
+import { DriveAuthExpiredError } from './drive-client.js';
 import { extractFileViaServer } from './upload-manager.js';
-import { findFolderByNameOrId, isDescendantOrSelf } from './folder-tree.js';
+import { findFolderByNameOrId } from './folder-tree.js';
 import { apiUrl, isGitHubPages } from './runtime-config.js';
 
 function escapeHtml(str = '') {
@@ -79,7 +82,7 @@ export function createMimiController({
             id: 'static_pages',
             label: 'Static Frontend Mode (GitHub Pages)',
             ok: true,
-            detail: 'Firebase Auth, Firestore sync, Storage uploads, folders, and previews run directly in your browser.',
+            detail: 'Firebase Auth, Firestore sync, Google Drive uploads/downloads, browser document extraction, folders, and previews run directly in your browser.',
           },
           {
             id: 'node_backend',
@@ -246,8 +249,8 @@ export function createMimiController({
         return fromDb;
       }
     }
-    // On-demand retrieval from Firebase Storage -> /api/extract
-    if (resource.storagePath || isWebDownloadUrl(resource.urlOrUri)) {
+    // On-demand retrieval from Google Drive or legacy Firebase Storage -> browser/server extractor
+    if (hasCloudBinary(resource) && resource.resourceType !== 'Link' && resource.resourceType !== 'Note') {
       const ext = (resource.fileExtension || '').toLowerCase();
       const extractable = ['pdf', 'docx', 'pptx', 'xlsx', 'xls', 'ods', 'txt', 'md', 'markdown', 'csv', 'json'].includes(ext)
         || ['PDF', 'Document', 'Presentation', 'Spreadsheet', 'Note'].includes(resource.resourceType);
@@ -280,9 +283,13 @@ export function createMimiController({
           }).catch(() => {});
           return entry;
         } catch (err) {
+          const msg =
+            err instanceof DriveAuthExpiredError || err?.code === 'DRIVE_AUTH_EXPIRED'
+              ? 'Google Drive authorization is needed or expired to read this file. Click Connect/Reconnect Drive in the sidebar.'
+              : err?.message || 'Could not download file for extraction.';
           return {
             extractionStatus: resource.extractionStatus || 'metadata_only',
-            extractionError: err?.message || 'Could not download file for extraction.',
+            extractionError: msg,
             extractedText: '',
           };
         }
@@ -331,7 +338,7 @@ export function createMimiController({
     for (const r of candidates) {
       const content = await ensureContentForResource(r);
       const isImg = r.resourceType === 'Image' || (r.mimeType || '').startsWith('image/');
-      if (isImg && attachedResourceIds.includes(r.id) && (r.storagePath || isWebDownloadUrl(r.urlOrUri))) {
+      if (isImg && attachedResourceIds.includes(r.id) && (r.driveFileId || r.storagePath || isWebDownloadUrl(r.urlOrUri))) {
         try {
           const blob = await downloadResourceBlob(r);
           if (blob.size <= 3.5 * 1024 * 1024) {
@@ -606,6 +613,7 @@ export function createMimiController({
         folderName: r.folderName,
         tagsCsv: r.tagsCsv,
         isFavorite: r.isFavorite,
+        storageProvider: inferStorageProvider(r),
         extractionStatus: r.extractionStatus || 'none',
         extractionError: r.extractionError || '',
       }));

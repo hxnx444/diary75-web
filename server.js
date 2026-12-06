@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -7,6 +8,17 @@ import { getMimiStatus, runMimiTurn } from './lib/mimi-agent.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+let appletOAuthClientId = '';
+try {
+  const appletCfgPath = path.join(__dirname, 'firebase-applet-config.json');
+  if (fs.existsSync(appletCfgPath)) {
+    const parsedCfg = JSON.parse(fs.readFileSync(appletCfgPath, 'utf-8'));
+    appletOAuthClientId = String(parsedCfg?.oAuthClientId || '').trim();
+  }
+} catch (err) {
+  console.warn('Could not read firebase-applet-config.json:', err?.message || err);
+}
 
 const app = express();
 const PORT = 3000;
@@ -47,8 +59,12 @@ app.use((req, res, next) => {
 
 app.get('/api/firebase-config', (_req, res) => {
   const apiKey = process.env.FIREBASE_API_KEY || '';
+  const driveOAuthClientId = (process.env.DRIVE_OAUTH_CLIENT_ID || appletOAuthClientId || '').trim();
   if (!apiKey) {
-    return res.json({ configured: false });
+    return res.json({
+      configured: false,
+      driveOAuthClientId,
+    });
   }
   return res.json({
     configured: true,
@@ -62,6 +78,7 @@ app.get('/api/firebase-config', (_req, res) => {
     },
     databaseId: process.env.FIRESTORE_DATABASE_ID || '(default)',
     appCheckSiteKey: process.env.FIREBASE_APP_CHECK_SITE_KEY || '',
+    driveOAuthClientId,
   });
 });
 
@@ -125,6 +142,14 @@ app.use('/js', express.static(path.join(__dirname, 'public', 'js')));
 
 app.get(['/manifest.json', '/diary75-web/manifest.json'], (_req, res) => {
   res.sendFile(path.join(__dirname, 'manifest.json'));
+});
+
+app.get(['/firebase-applet-config.json', '/diary75-web/firebase-applet-config.json'], (_req, res) => {
+  const cfgPath = path.join(__dirname, 'firebase-applet-config.json');
+  if (fs.existsSync(cfgPath)) {
+    return res.sendFile(cfgPath);
+  }
+  return res.status(404).json({ error: 'Not found' });
 });
 
 app.get(['/sw.js', '/diary75-web/sw.js'], (_req, res) => {
