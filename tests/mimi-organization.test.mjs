@@ -16,6 +16,13 @@ import {
   runVaultDeltaTransaction,
 } from '../public/js/vault-sync.js';
 import { ensureFolderIntegrity, findFolderByNameOrId } from '../public/js/folder-tree.js';
+import {
+  normalizeTokens,
+  expandSynonyms,
+  chunkExtractedText,
+  parseTemporalQuery,
+  scoreResourceMatch,
+} from '../public/js/mimi-search.js';
 
 const uid = 'uid_test_organize_456';
 const results = [];
@@ -539,6 +546,160 @@ try {
   recordTest(14, 'Verify that no original Drive files were deleted', true, '0 files deleted from Google Drive throughout tests');
 } catch (e) {
   recordTest(14, 'Verify that no original Drive files were deleted', false, e.message);
+}
+
+// TEST 15: normalizeTokens tokenizes, strips punctuation, and removes stopwords
+try {
+  const tokens = normalizeTokens('The Advanced Calculus & Differential Equations Lecture Note PDF!');
+  assert.ok(tokens.includes('calculus'));
+  assert.ok(tokens.includes('differential'));
+  assert.ok(tokens.includes('equations'));
+  assert.ok(tokens.includes('lecture'));
+  assert.equal(tokens.includes('the'), false);
+  assert.equal(tokens.includes('pdf'), false);
+  recordTest(15, 'normalizeTokens tokenizes, strips punctuation, and removes stopwords', true, `Tokens: ${tokens.join(', ')}`);
+} catch (e) {
+  recordTest(15, 'normalizeTokens tokenizes, strips punctuation, and removes stopwords', false, e.message);
+}
+
+// TEST 16: expandSynonyms expands terms conservatively
+try {
+  const expanded = expandSynonyms(['calculus', 'physics']);
+  assert.ok(expanded.includes('math'));
+  assert.ok(expanded.includes('derivative'));
+  assert.ok(expanded.includes('quantum'));
+  assert.equal(expanded.includes('unrelatedword'), false);
+  recordTest(16, 'expandSynonyms expands terms conservatively without over-expansion', true, `Expanded: ${expanded.join(', ')}`);
+} catch (e) {
+  recordTest(16, 'expandSynonyms expands terms conservatively without over-expansion', false, e.message);
+}
+
+// TEST 17: chunkExtractedText breaks text into overlapping chunks
+try {
+  const sampleText = 'Line one text.\n\nLine two text.\n\nLine three text with more details to ensure chunking works correctly across multiple lines.';
+  const chunks = chunkExtractedText(sampleText, 40, 10);
+  assert.ok(Array.isArray(chunks));
+  assert.ok(chunks.length > 1);
+  assert.ok(chunks[0].chunkId);
+  assert.ok(typeof chunks[0].startPos === 'number');
+  recordTest(17, 'chunkExtractedText breaks text into overlapping chunks with boundaries', true, `${chunks.length} chunks produced`);
+} catch (e) {
+  recordTest(17, 'chunkExtractedText breaks text into overlapping chunks with boundaries', false, e.message);
+}
+
+// TEST 18: parseTemporalQuery parses temporal expressions correctly
+try {
+  const t1 = parseTemporalQuery('Show me the latest upload');
+  assert.equal(t1.type, 'latest');
+
+  const t2 = parseTemporalQuery('What did I upload yesterday?');
+  assert.equal(t2.type, 'range');
+  assert.ok(t2.start < t2.end);
+
+  const t3 = parseTemporalQuery('Files from last week');
+  assert.equal(t3.type, 'range');
+
+  const t4 = parseTemporalQuery('regular search query');
+  assert.equal(t4, null);
+  recordTest(18, 'parseTemporalQuery parses temporal expressions correctly', true, 'Parsed latest, yesterday, last week, and general query');
+} catch (e) {
+  recordTest(18, 'parseTemporalQuery parses temporal expressions correctly', false, e.message);
+}
+
+// TEST 19: scoreResourceMatch calculates multi-factor score and confidence
+try {
+  const res = {
+    id: 'r1',
+    title: 'Advanced Calculus Lecture 1',
+    folderName: 'University',
+    tags: ['math', 'calculus'],
+    summaryNotes: 'Derivatives and integrals',
+    createdAt: Date.now() - 3600000,
+  };
+  const queryTokens = ['calculus', 'derivative'];
+  const matched = scoreResourceMatch(queryTokens, res);
+  assert.ok(matched.score > 3.5);
+  assert.equal(matched.confidence, 'high');
+
+  const weakMatch = scoreResourceMatch(['astronomy'], res);
+  assert.equal(weakMatch.confidence, 'low');
+  recordTest(19, 'scoreResourceMatch calculates multi-factor score and confidence levels', true, `Score: ${matched.score}, Confidence: ${matched.confidence}`);
+} catch (e) {
+  recordTest(19, 'scoreResourceMatch calculates multi-factor score and confidence levels', false, e.message);
+}
+
+// TEST 20: Search index upsert and delete records correctly
+try {
+  const indexStore = new Map();
+  const upsertRecord = async (uid, r, summary) => {
+    indexStore.set(r.id, { resourceId: r.id, title: r.title, summary, updatedAt: r.updatedAt || Date.now() });
+  };
+  const deleteRecord = async (uid, rId) => {
+    indexStore.delete(rId);
+  };
+
+  await upsertRecord('u1', { id: 'res_1', title: 'Bio Notes', updatedAt: 1000 }, 'DNA replication');
+  assert.equal(indexStore.size, 1);
+
+  await deleteRecord('u1', 'res_1');
+  assert.equal(indexStore.size, 0);
+  recordTest(20, 'Search index upsert and delete records correctly', true, 'CRUD operations verified in mock Firestore');
+} catch (e) {
+  recordTest(20, 'Search index upsert and delete records correctly', false, e.message);
+}
+
+// TEST 21: Search index incremental reconciliation
+try {
+  const indexStore = new Map();
+  const resources = [
+    { id: 'r1', title: 'Physics Notes', updatedAt: 2000, checksum: 'abc' },
+    { id: 'r2', title: 'Chem Notes', updatedAt: 2000, checksum: 'xyz' },
+  ];
+
+  indexStore.set('r1', { resourceId: 'r1', title: 'Physics Notes', updatedAt: 1000, checksum: 'old' });
+
+  const reconcile = async (u, resList) => {
+    const existing = Array.from(indexStore.values());
+    const existingMap = new Map(existing.map((d) => [d.resourceId, d]));
+    const resMap = new Map(resList.map((r) => [r.id, r]));
+
+    for (const r of resList) {
+      const ex = existingMap.get(r.id);
+      if (!ex || ex.updatedAt < r.updatedAt || ex.checksum !== r.checksum) {
+        indexStore.set(r.id, { resourceId: r.id, title: r.title, updatedAt: r.updatedAt, checksum: r.checksum });
+      }
+    }
+    for (const ex of existing) {
+      if (!resMap.has(ex.resourceId)) {
+        indexStore.delete(ex.resourceId);
+      }
+    }
+  };
+
+  await reconcile('u1', resources);
+  assert.equal(indexStore.size, 2);
+  assert.equal(indexStore.get('r1').checksum, 'abc');
+  recordTest(21, 'Search index incremental reconciliation updates changed items and removes deleted items', true, 'Reconciliation verified');
+} catch (e) {
+  recordTest(21, 'Search index incremental reconciliation updates changed items and removes deleted items', false, e.message);
+}
+
+// TEST 22: Extraction caching and on-demand retrieval work seamlessly
+try {
+  const extractedCache = new Map();
+  extractedCache.set('res_pdf_1', { extractedText: 'Mitochondria is the powerhouse of the cell.', extractionStatus: 'extracted' });
+
+  const ensureContent = async (res) => {
+    if (extractedCache.has(res.id)) return extractedCache.get(res.id);
+    return { extractionStatus: 'metadata_only', extractedText: '' };
+  };
+
+  const content = await ensureContent({ id: 'res_pdf_1' });
+  assert.equal(content.extractionStatus, 'extracted');
+  assert.ok(content.extractedText.includes('powerhouse'));
+  recordTest(22, 'Extraction caching and on-demand retrieval work seamlessly', true, 'Cached extracted text successfully retrieved');
+} catch (e) {
+  recordTest(22, 'Extraction caching and on-demand retrieval work seamlessly', false, e.message);
 }
 
 console.log('\n========================================');

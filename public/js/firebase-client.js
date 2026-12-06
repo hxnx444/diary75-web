@@ -46,6 +46,7 @@ import {
   parseVaultPayloadJson,
   runVaultDeltaTransaction,
 } from './vault-sync.js';
+import { normalizeTokens } from './mimi-search.js';
 
 export {
   isWebDownloadUrl,
@@ -728,3 +729,93 @@ export async function fetchAuthoritativeVault(uid) {
     lastUpdatedEpochMs: Number(data.lastUpdatedEpochMs) || 0,
   };
 }
+
+// Independent Resource Search Index (users/{uid}/resource_search_index/{resourceId})
+export async function upsertSearchIndexRecord(uid, resource, textSummary = '') {
+  if (!db || !uid || !resource?.id) return;
+  const cleanSummary = String(textSummary || resource.summaryNotes || '').slice(0, 1500);
+  const searchableText = `${resource.title || ''} ${resource.fileName || ''} ${resource.folderName || ''} ${Array.isArray(resource.tags) ? resource.tags.join(' ') : resource.tagsCsv || ''} ${cleanSummary}`;
+  const tokens = normalizeTokens(searchableText);
+
+  const indexDoc = {
+    resourceId: String(resource.id),
+    title: String(resource.title || resource.fileName || 'Untitled'),
+    fileName: String(resource.fileName || ''),
+    folderId: String(resource.folderId || 'folder_general'),
+    folderName: String(resource.folderName || 'General'),
+    tags: Array.isArray(resource.tags) ? resource.tags : String(resource.tagsCsv || '').split(',').map((t) => t.trim()).filter(Boolean),
+    createdAt: Number(resource.createdAt) || Date.now(),
+    updatedAt: Number(resource.updatedAt) || Number(resource.createdAt) || Date.now(),
+    extractionStatus: String(resource.extractionStatus || 'none'),
+    textSummary: cleanSummary,
+    normalizedTokens: tokens,
+    checksum: String(resource.checksum || resource.localChecksum || ''),
+    indexedAt: Date.now(),
+  };
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'resource_search_index', indexDoc.resourceId), indexDoc, { merge: true });
+  } catch (err) {
+    recordSubcollectionWarning('resource_search_index', err);
+  }
+}
+
+export async function deleteSearchIndexRecord(uid, resourceId) {
+  if (!db || !uid || !resourceId) return;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'resource_search_index', resourceId));
+  } catch (err) {
+    recordSubcollectionWarning('resource_search_index', err);
+  }
+}
+
+export async function querySearchIndex(uid, maxItems = 200) {
+  if (!db || !uid) return [];
+  try {
+    const colRef = collection(db, 'users', uid, 'resource_search_index');
+    const q = query(colRef, orderBy('updatedAt', 'desc'), limit(maxItems));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data());
+  } catch (err) {
+    recordSubcollectionWarning('resource_search_index', err);
+    return [];
+  }
+}
+
+export async function reconcileSearchIndex(uid, resources = [], extractedCache = new Map()) {
+  if (!db || !uid || !Array.isArray(resources)) return;
+  try {
+    const existingIndexDocs = await querySearchIndex(uid, 500);
+    const indexMap = new Map(existingIndexDocs.map((d) => [d.resourceId, d]));
+    const resourceMap = new Map(resources.map((r) => [r.id, r]));
+
+    const batchWrites = [];
+    const deletes = [];
+
+    // Detect new or updated resources needing indexing
+    for (const r of resources) {
+      if (!r || !r.id) continue;
+      const cachedIndex = indexMap.get(r.id);
+      const cachedText = extractedCache.get(r.id)?.extractedText || r.summaryNotes || '';
+      const rUpdated = Number(r.updatedAt) || Number(r.createdAt) || 0;
+
+      if (!cachedIndex || cachedIndex.updatedAt < rUpdated || (cachedText && !cachedIndex.textSummary)) {
+        batchWrites.push(upsertSearchIndexRecord(uid, r, cachedText));
+      }
+    }
+
+    // Detect deleted resources
+    for (const idxDoc of existingIndexDocs) {
+      if (!resourceMap.has(idxDoc.resourceId)) {
+        deletes.push(deleteSearchIndexRecord(uid, idxDoc.resourceId));
+      }
+    }
+
+    if (batchWrites.length > 0 || deletes.length > 0) {
+      await Promise.allSettled([...batchWrites, ...deletes]);
+    }
+  } catch (err) {
+    recordSubcollectionWarning('resource_search_index/reconcile', err);
+  }
+}
+
