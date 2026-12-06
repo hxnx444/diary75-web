@@ -1,0 +1,1377 @@
+import {
+  initFirebase,
+  subscribeAuth,
+  signInWithGoogle,
+  signOutUser,
+  subscribeDiaryVault,
+  saveDiaryVault,
+  upsertResourceRecord,
+  deleteResourceRecord,
+  deleteStorageFile,
+  saveExtractedContent,
+  isWebDownloadUrl,
+  isAndroidLocalUri,
+  diagnostics,
+} from './firebase-client.js';
+import {
+  STARTER_FOLDER_TEMPLATES,
+  FOLDER_ICON_CHOICES,
+  createDefaultBaseFolders,
+  ensureFolderIntegrity,
+  getFolderPath,
+  getDescendantFolderIds,
+  isDescendantOrSelf,
+  applyStarterTemplates,
+} from './folder-tree.js';
+import { UploadQueueManager, formatBytes } from './upload-manager.js';
+import { createPreviewController } from './preview-modal.js';
+import { createMimiController } from './mimi-ui.js';
+
+function escapeHtml(str = '') {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Application State
+let currentUser = null;
+let resources = [];
+let folders = createDefaultBaseFolders();
+const extractedCache = new Map();
+
+let activeViewMode = 'all'; // all | favorites | recent | modified | folder | mimi
+let activeFolderId = null;
+let expandedFolderIds = new Set(['folder_general']);
+let activeFilterType = 'all';
+let sortField = 'createdAt'; // createdAt | updatedAt | title | resourceType | sizeBytes
+let sortDir = 'desc';
+let folderSearchQuery = '';
+let folderSortMode = 'name'; // name | createdAt
+let searchQuery = '';
+let selectedResourceIds = new Set();
+let visiblePageLimit = 50;
+let vaultLoadedOnce = false;
+let cloudSaveTimer = null;
+
+// Toast Helper
+function showToast(message, type = 'info') {
+  const stack = document.getElementById('toast-stack');
+  if (!stack) return;
+  const el = document.createElement('div');
+  el.className = `toast-item ${type}`;
+  el.textContent = message;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.remove();
+  }, 4500);
+}
+
+// Custom Non-Blocking Prompt & Confirm Dialogs (no window.alert/confirm/prompt)
+function openPromptDialog(title, defaultValue = '') {
+  return new Promise((resolve) => {
+    const modal = document.getElementById('dialog-modal');
+    const titleEl = document.getElementById('dialog-modal-title');
+    const msgEl = document.getElementById('dialog-modal-message');
+    const inputEl = document.getElementById('dialog-modal-input');
+    const confirmBtn = document.getElementById('dialog-confirm-btn');
+    const cancelBtn = document.getElementById('dialog-cancel-btn');
+
+    titleEl.textContent = title;
+    msgEl.style.display = 'none';
+    inputEl.style.display = 'block';
+    inputEl.value = defaultValue;
+    modal.style.display = 'flex';
+    inputEl.focus();
+
+    const cleanup = (val) => {
+      modal.style.display = 'none';
+      confirmBtn.onclick = null;
+      cancelBtn.onclick = null;
+      resolve(val);
+    };
+    confirmBtn.onclick = () => cleanup(inputEl.value.trim() || null);
+    cancelBtn.onclick = () => cleanup(null);
+  });
+}
+
+function openConfirmDialog(title, message) {
+  return new Promise((resolve) => {
+    const modal = document.getElementById('dialog-modal');
+    const titleEl = document.getElementById('dialog-modal-title');
+    const msgEl = document.getElementById('dialog-modal-message');
+    const inputEl = document.getElementById('dialog-modal-input');
+    const confirmBtn = document.getElementById('dialog-confirm-btn');
+    const cancelBtn = document.getElementById('dialog-cancel-btn');
+
+    titleEl.textContent = title;
+    msgEl.textContent = message;
+    msgEl.style.display = 'block';
+    inputEl.style.display = 'none';
+    modal.style.display = 'flex';
+
+    const cleanup = (val) => {
+      modal.style.display = 'none';
+      confirmBtn.onclick = null;
+      cancelBtn.onclick = null;
+      resolve(val);
+    };
+    confirmBtn.onclick = () => cleanup(true);
+    cancelBtn.onclick = () => cleanup(false);
+  });
+}
+
+function getActiveFolderObject() {
+  if (activeFolderId) {
+    const found = folders.find((f) => f.id === activeFolderId);
+    if (found) return found;
+  }
+  return folders.find((f) => f.id === 'folder_general') || folders[0];
+}
+
+function scheduleVaultSync() {
+  if (!currentUser) return;
+  if (cloudSaveTimer) clearTimeout(cloudSaveTimer);
+  cloudSaveTimer = setTimeout(async () => {
+    try {
+      await saveDiaryVault(currentUser.uid, resources, folders);
+      renderSyncBadge();
+    } catch (err) {
+      showToast(`Cloud sync failed: ${err?.message || 'Unknown error'}`, 'error');
+      renderSyncBadge();
+    }
+  }, 250);
+}
+
+async function flushVaultSyncNow() {
+  if (!currentUser) return;
+  if (cloudSaveTimer) {
+    clearTimeout(cloudSaveTimer);
+    cloudSaveTimer = null;
+  }
+  await saveDiaryVault(currentUser.uid, resources, folders);
+  renderSyncBadge();
+}
+
+// Controllers
+const previewCtrl = createPreviewController({
+  getUid: () => currentUser?.uid || null,
+  getFolders: () => folders,
+  extractedCache,
+  onSaveResource: async (updated) => {
+    const idx = resources.findIndex((r) => r.id === updated.id);
+    if (idx !== -1) resources[idx] = updated;
+    else resources.unshift(updated);
+    if (currentUser) {
+      await upsertResourceRecord(currentUser.uid, updated);
+      await flushVaultSyncNow();
+    }
+    renderAll();
+  },
+  onAskMimiAboutResource: (resource) => {
+    mimiCtrl.attachResource(resource.id);
+    switchView('mimi');
+    document.getElementById('mimi-input')?.focus();
+  },
+  onToast: showToast,
+});
+
+const uploadManager = new UploadQueueManager({
+  getUid: () => currentUser?.uid || null,
+  getFolder: () => getActiveFolderObject(),
+  getExistingResources: () => resources,
+  onItemComplete: async (newRes, extractedText) => {
+    if (extractedText) {
+      extractedCache.set(newRes.id, {
+        resourceId: newRes.id,
+        extractionStatus: newRes.extractionStatus,
+        extractedText,
+        updatedAt: Date.now(),
+      });
+    }
+    const existingIdx = resources.findIndex((r) => r.id === newRes.id);
+    if (existingIdx !== -1) resources[existingIdx] = newRes;
+    else resources.unshift(newRes);
+    await flushVaultSyncNow();
+    renderAll();
+  },
+  onQueueChange: (items, summary) => renderUploadQueue(items, summary),
+});
+
+const mimiCtrl = createMimiController({
+  getUid: () => currentUser?.uid || null,
+  getResources: () => resources,
+  getFolders: () => folders,
+  extractedCache,
+  onCreateFolder: async ({ name, parentId = null, description = '', icon = '📁' }) => {
+    const cleanName = String(name || '').trim();
+    if (!cleanName) throw new Error('Folder name is required.');
+    const existing = folders.find(
+      (f) => f.name.toLowerCase() === cleanName.toLowerCase() && (f.parentId || null) === (parentId || null)
+    );
+    if (existing) return existing;
+    const now = Date.now();
+    const folder = {
+      id: `folder_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      parentId: parentId || null,
+      icon: icon || '📁',
+      description: description || '',
+      createdAt: now,
+      updatedAt: now,
+    };
+    folders.push(folder);
+    if (parentId) expandedFolderIds.add(parentId);
+    await flushVaultSyncNow();
+    renderAll();
+    return folder;
+  },
+  onMoveResource: async (resourceId, targetFolderId) => {
+    const resObj = resources.find((r) => r.id === resourceId);
+    const targetFolder = folders.find((f) => f.id === targetFolderId);
+    if (!resObj || !targetFolder) throw new Error('Resource or target folder not found.');
+    resObj.folderId = targetFolder.id;
+    resObj.folderName = targetFolder.name;
+    resObj.category = targetFolder.name;
+    resObj.updatedAt = Date.now();
+    if (currentUser) await upsertResourceRecord(currentUser.uid, resObj);
+    await flushVaultSyncNow();
+    renderAll();
+  },
+  onCreateNote: async ({ title, content, folderId = 'folder_general', tags = [] }) => {
+    const folderObj = folders.find((f) => f.id === folderId) || getActiveFolderObject();
+    const now = Date.now();
+    const note = {
+      id: `res_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      title: String(title || 'Untitled Note').trim(),
+      fileName: '',
+      resourceType: 'Note',
+      mimeType: 'text/markdown',
+      fileExtension: 'md',
+      sizeBytes: new Blob([content || '']).size,
+      category: folderObj.name,
+      folderId: folderObj.id,
+      folderName: folderObj.name,
+      tags,
+      tagsCsv: tags.join(','),
+      urlOrUri: '',
+      storagePath: '',
+      summaryNotes: content || '',
+      allowMimiAccess: true,
+      isFavorite: false,
+      createdAt: now,
+      updatedAt: now,
+      uploadStatus: 'completed',
+      extractionStatus: 'extracted',
+      extractionError: '',
+    };
+    resources.unshift(note);
+    extractedCache.set(note.id, {
+      resourceId: note.id,
+      extractionStatus: 'extracted',
+      extractedText: content || '',
+      updatedAt: now,
+    });
+    if (currentUser) {
+      await upsertResourceRecord(currentUser.uid, note);
+      await saveExtractedContent(currentUser.uid, note.id, {
+        status: 'extracted',
+        text: content || '',
+        error: '',
+        meta: {},
+      }).catch(() => {});
+      await flushVaultSyncNow();
+    }
+    renderAll();
+    return note;
+  },
+  onSaveResource: async (updated) => {
+    const idx = resources.findIndex((r) => r.id === updated.id);
+    if (idx !== -1) resources[idx] = updated;
+    if (currentUser) {
+      await upsertResourceRecord(currentUser.uid, updated);
+      await flushVaultSyncNow();
+    }
+    renderAll();
+  },
+  onDeleteResourceConfirmed: async (resourceId) => {
+    await executeDeleteResources([resourceId]);
+  },
+  onDeleteFolderConfirmed: async (folderId) => {
+    await executeDeleteFolder(folderId);
+  },
+  onOpenPreviewById: (resId) => {
+    const r = resources.find((item) => item.id === resId);
+    if (r) previewCtrl.openPreview(r);
+    else showToast('Resource no longer exists in library.', 'error');
+  },
+  onPromptInput: openPromptDialog,
+  onToast: showToast,
+});
+
+// Delete Execution
+async function executeDeleteResources(ids) {
+  const idSet = new Set(ids);
+  const targets = resources.filter((r) => idSet.has(r.id));
+  resources = resources.filter((r) => !idSet.has(r.id));
+  for (const id of idSet) {
+    selectedResourceIds.delete(id);
+    extractedCache.delete(id);
+  }
+  if (currentUser) {
+    for (const t of targets) {
+      if (t.storagePath) {
+        await deleteStorageFile(t.storagePath).catch((err) => {
+          console.warn('Storage delete warning:', err);
+        });
+      }
+      await deleteResourceRecord(currentUser.uid, t.id);
+    }
+    await flushVaultSyncNow();
+  }
+  renderAll();
+}
+
+async function executeDeleteFolder(folderId) {
+  if (folderId === 'folder_general') {
+    showToast('The General root folder cannot be deleted.', 'error');
+    return;
+  }
+  const subtreeIds = getDescendantFolderIds(folders, folderId);
+  // Move resources inside deleted folders safely to General instead of destroying user files!
+  const generalFolder = folders.find((f) => f.id === 'folder_general') || folders[0];
+  for (const r of resources) {
+    if (subtreeIds.has(r.folderId)) {
+      r.folderId = generalFolder.id;
+      r.folderName = generalFolder.name;
+      r.updatedAt = Date.now();
+      if (currentUser) await upsertResourceRecord(currentUser.uid, r);
+    }
+  }
+  folders = folders.filter((f) => !subtreeIds.has(f.id));
+  if (subtreeIds.has(activeFolderId)) {
+    activeFolderId = null;
+    activeViewMode = 'all';
+  }
+  await flushVaultSyncNow();
+  renderAll();
+  showToast('Folder removed; contained resources were safely moved to General.', 'info');
+}
+
+// Rendering
+function renderSyncBadge() {
+  const badge = document.getElementById('auth-status-badge');
+  const authBtn = document.getElementById('auth-btn');
+  const usageEl = document.getElementById('storage-usage-text');
+
+  if (currentUser) {
+    if (badge) {
+      badge.textContent = `${(currentUser.displayName || currentUser.email || 'ONLINE').split(' ')[0].toUpperCase()} • ${diagnostics.vaultSyncStatus.toUpperCase()}`;
+      badge.className = `pixel-badge ${diagnostics.vaultSyncStatus === 'error' ? 'badge-danger' : 'badge-mint'}`;
+    }
+    if (authBtn) authBtn.textContent = 'SIGN OUT';
+  } else {
+    if (badge) {
+      badge.textContent = 'SIGN IN REQUIRED';
+      badge.className = 'pixel-badge';
+    }
+    if (authBtn) authBtn.textContent = 'SIGN IN GOOGLE';
+  }
+
+  if (usageEl) {
+    const totalBytes = resources.reduce((sum, r) => sum + (Number(r.sizeBytes) || 0), 0);
+    usageEl.textContent = `${resources.length} resources • ${folders.length} folders • ${formatBytes(totalBytes)}`;
+  }
+}
+
+function renderFolderTree() {
+  const container = document.getElementById('folder-tree-list');
+  if (!container) return;
+
+  const q = folderSearchQuery.toLowerCase().trim();
+  const childrenMap = new Map();
+  for (const f of folders) {
+    const p = f.parentId || '__root__';
+    if (!childrenMap.has(p)) childrenMap.set(p, []);
+    childrenMap.get(p).push(f);
+  }
+
+  for (const list of childrenMap.values()) {
+    list.sort((a, b) => {
+      if (folderSortMode === 'createdAt') return (b.createdAt || 0) - (a.createdAt || 0);
+      return a.name.localeCompare(b.name);
+    });
+  }
+
+  const countByFolder = new Map();
+  for (const r of resources) {
+    const fid = r.folderId || folders.find((f) => f.name.toLowerCase() === (r.folderName || '').toLowerCase())?.id || 'folder_general';
+    countByFolder.set(fid, (countByFolder.get(fid) || 0) + 1);
+  }
+
+  const lines = [];
+  function walk(parentId, depth) {
+    const list = childrenMap.get(parentId) || [];
+    for (const f of list) {
+      const hasChildren = (childrenMap.get(f.id) || []).length > 0;
+      const matchesSearch = !q || f.name.toLowerCase().includes(q) || (f.description || '').toLowerCase().includes(q);
+      const isExpanded = q ? true : expandedFolderIds.has(f.id);
+
+      if (matchesSearch || hasChildren) {
+        const isActive = activeViewMode === 'folder' && activeFolderId === f.id;
+        lines.push(`
+          <div class="folder-node ${isActive ? 'active' : ''}" data-folder-id="${escapeHtml(f.id)}" style="padding-left: ${6 + depth * 14}px;">
+            <button class="folder-node-toggle" data-toggle-folder="${escapeHtml(f.id)}" title="Expand/Collapse">${hasChildren ? (isExpanded ? '▾' : '▸') : '·'}</button>
+            <span>${escapeHtml(f.icon || '📁')}</span>
+            <span class="folder-node-label" title="${escapeHtml(f.description || f.name)}">${escapeHtml(f.name)}</span>
+            <span class="folder-node-count">${countByFolder.get(f.id) || 0}</span>
+          </div>
+        `);
+      }
+      if (hasChildren && isExpanded) {
+        walk(f.id, depth + 1);
+      }
+    }
+  }
+
+  walk('__root__', 0);
+  container.innerHTML = lines.join('');
+
+  container.querySelectorAll('[data-toggle-folder]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.toggleFolder;
+      if (expandedFolderIds.has(id)) expandedFolderIds.delete(id);
+      else expandedFolderIds.add(id);
+      renderFolderTree();
+    });
+  });
+
+  container.querySelectorAll('.folder-node').forEach((el) => {
+    el.addEventListener('click', () => {
+      openFolderView(el.dataset.folderId);
+    });
+  });
+}
+
+function renderBreadcrumbsAndSubfolders() {
+  const bar = document.getElementById('breadcrumb-bar');
+  const subStrip = document.getElementById('subfolder-strip');
+  if (!bar || !subStrip) return;
+
+  if (activeViewMode !== 'folder' || !activeFolderId) {
+    bar.style.display = 'none';
+    subStrip.style.display = 'none';
+    return;
+  }
+
+  const activeFolder = folders.find((f) => f.id === activeFolderId);
+  if (!activeFolder) {
+    bar.style.display = 'none';
+    subStrip.style.display = 'none';
+    return;
+  }
+
+  const trail = getFolderPath(folders, activeFolderId);
+  bar.style.display = 'flex';
+  bar.innerHTML = `
+    <div class="breadcrumb-trail">
+      <button class="crumb-btn" data-crumb-root="1">📚 Library</button>
+      ${trail
+        .map(
+          (f) => `<span>›</span><button class="crumb-btn" data-crumb-id="${escapeHtml(f.id)}">${escapeHtml(f.icon || '📁')} ${escapeHtml(f.name)}</button>`
+        )
+        .join('')}
+      ${activeFolder.description ? `<span style="font-size:11.5px; color:var(--ink-secondary); margin-left:8px;">— ${escapeHtml(activeFolder.description)}</span>` : ''}
+    </div>
+    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+      <button class="pixel-btn" style="padding:4px 8px; font-size:11px;" id="btn-new-subfolder">+ SUBFOLDER</button>
+      <button class="pixel-btn" style="padding:4px 8px; font-size:11px;" id="btn-edit-folder">✎ EDIT</button>
+      ${
+        activeFolder.id !== 'folder_general'
+          ? `<button class="pixel-btn" style="padding:4px 8px; font-size:11px; color:var(--danger); border-color:var(--danger);" id="btn-del-folder">✕ DELETE</button>`
+          : ''
+      }
+    </div>
+  `;
+
+  bar.querySelector('[data-crumb-root]')?.addEventListener('click', () => switchView('all'));
+  bar.querySelectorAll('[data-crumb-id]').forEach((btn) => {
+    btn.addEventListener('click', () => openFolderView(btn.dataset.crumbId));
+  });
+  document.getElementById('btn-new-subfolder')?.addEventListener('click', () => openFolderModal(null, activeFolder.id));
+  document.getElementById('btn-edit-folder')?.addEventListener('click', () => openFolderModal(activeFolder, activeFolder.parentId));
+  document.getElementById('btn-del-folder')?.addEventListener('click', async () => {
+    const ok = await openConfirmDialog(
+      'Delete Folder?',
+      `Delete folder "${activeFolder.name}" and its subfolders? Resources inside will be safely moved to General.`
+    );
+    if (ok) await executeDeleteFolder(activeFolder.id);
+  });
+
+  const children = folders
+    .filter((f) => f.parentId === activeFolderId)
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  if (children.length === 0) {
+    subStrip.style.display = 'none';
+    subStrip.innerHTML = '';
+  } else {
+    subStrip.style.display = 'grid';
+    subStrip.innerHTML = children
+      .map((c) => {
+        const count = resources.filter((r) => r.folderId === c.id).length;
+        return `
+          <div class="subfolder-card" data-open-sub="${escapeHtml(c.id)}">
+            <div style="min-width:0;">
+              <div style="font-weight:700; font-size:13.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(c.icon || '📁')} ${escapeHtml(c.name)}</div>
+              <div style="font-size:11px; color:var(--ink-secondary);">${escapeHtml(c.description || 'Subfolder')}</div>
+            </div>
+            <span class="pixel-badge badge-lavender">${count}</span>
+          </div>
+        `;
+      })
+      .join('');
+    subStrip.querySelectorAll('[data-open-sub]').forEach((card) => {
+      card.addEventListener('click', () => openFolderView(card.dataset.openSub));
+    });
+  }
+}
+
+function getFilteredResources() {
+  const now = Date.now();
+  const sevenDays = 7 * 86400000;
+  let activeSubtree = null;
+  if (activeViewMode === 'folder' && activeFolderId) {
+    activeSubtree = getDescendantFolderIds(folders, activeFolderId);
+  }
+
+  const filtered = resources.filter((r) => {
+    if (activeViewMode === 'favorites' && !r.isFavorite) return false;
+    if (activeViewMode === 'recent' && now - (r.createdAt || 0) > sevenDays) return false;
+    if (activeViewMode === 'modified' && now - (r.updatedAt || r.createdAt || 0) > sevenDays) return false;
+    if (activeSubtree) {
+      const fMatch = activeSubtree.has(r.folderId);
+      const nameMatch = folders
+        .filter((f) => activeSubtree.has(f.id))
+        .some((f) => f.name.toLowerCase() === (r.folderName || '').toLowerCase());
+      if (!fMatch && !nameMatch) return false;
+    }
+    if (activeFilterType !== 'all') {
+      if (activeFilterType === 'Document') {
+        if (!['Document', 'ProjectDoc'].includes(r.resourceType)) return false;
+      } else if (r.resourceType !== activeFilterType) {
+        return false;
+      }
+    }
+    if (searchQuery) {
+      const q = searchQuery.toLowerCase();
+      const hay = `${r.title || ''} ${r.fileName || ''} ${r.tagsCsv || ''} ${r.category || ''} ${r.folderName || ''} ${r.summaryNotes || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  filtered.sort((a, b) => {
+    let cmp = 0;
+    if (sortField === 'title') {
+      cmp = (a.title || '').localeCompare(b.title || '');
+    } else if (sortField === 'resourceType') {
+      cmp = (a.resourceType || '').localeCompare(b.resourceType || '');
+    } else if (sortField === 'sizeBytes') {
+      cmp = (Number(a.sizeBytes) || 0) - (Number(b.sizeBytes) || 0);
+    } else if (sortField === 'updatedAt') {
+      cmp = (Number(a.updatedAt) || Number(a.createdAt) || 0) - (Number(b.updatedAt) || Number(b.createdAt) || 0);
+    } else {
+      cmp = (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0);
+    }
+    return sortDir === 'asc' ? cmp : -cmp;
+  });
+
+  return filtered;
+}
+
+function renderBulkBar() {
+  const bar = document.getElementById('bulk-action-bar');
+  const countEl = document.getElementById('bulk-selected-count');
+  const moveSelect = document.getElementById('bulk-move-folder');
+  if (!bar) return;
+
+  if (selectedResourceIds.size === 0) {
+    bar.style.display = 'none';
+    return;
+  }
+
+  bar.style.display = 'flex';
+  if (countEl) countEl.textContent = `${selectedResourceIds.size} selected`;
+  if (moveSelect) {
+    moveSelect.innerHTML = folders
+      .map((f) => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.icon || '📁')} ${escapeHtml(f.name)}</option>`)
+      .join('');
+  }
+}
+
+function renderResourceTable() {
+  const tbody = document.getElementById('resource-tbody');
+  const loadMoreWrap = document.getElementById('pagination-wrap');
+  if (!tbody) return;
+
+  const filtered = getFilteredResources();
+  const visible = filtered.slice(0, visiblePageLimit);
+
+  if (filtered.length === 0) {
+    const emptyMsg = !currentUser
+      ? 'Sign in with Google to load your synced Diary75 library from Firestore & Firebase Storage.'
+      : activeViewMode === 'folder'
+        ? 'This folder is empty. Drag & drop files above, upload a batch, or create a note.'
+        : 'No resources match your current filters.';
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; padding:26px; color:var(--ink-secondary);">${escapeHtml(emptyMsg)}</td></tr>`;
+    if (loadMoreWrap) loadMoreWrap.style.display = 'none';
+    renderBulkBar();
+    return;
+  }
+
+  tbody.innerHTML = visible
+    .map((r) => {
+      const checked = selectedResourceIds.has(r.id) ? 'checked' : '';
+      const tagsHtml = (r.tagsCsv || '')
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .slice(0, 4)
+        .map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`)
+        .join('');
+
+      const extStatus = r.extractionStatus || (r.resourceType === 'Note' ? 'extracted' : 'none');
+      const statusBadge =
+        extStatus === 'extracted'
+          ? '<span class="pixel-badge badge-mint" style="font-size:8.5px;" title="Text content indexed for Mimi">INDEXED</span>'
+          : extStatus === 'failed'
+            ? '<span class="pixel-badge badge-danger" style="font-size:8.5px;" title="Extraction failed">NO TEXT</span>'
+            : '<span class="pixel-badge badge-lavender" style="font-size:8.5px;" title="Metadata available">META</span>';
+
+      const uriNotice = isAndroidLocalUri(r.urlOrUri)
+        ? `<div style="font-size:10.5px; color:var(--ink-secondary);">📱 Android device URI (sync binary from Android to preview)</div>`
+        : '';
+
+      return `
+        <tr>
+          <td><input type="checkbox" data-select-res="${escapeHtml(r.id)}" ${checked}></td>
+          <td>
+            <div style="font-weight:700; display:flex; align-items:center; gap:6px; cursor:pointer;" data-preview-res="${escapeHtml(r.id)}">
+              <span>${r.isFavorite ? '⭐' : '📄'}</span>
+              <span>${escapeHtml(r.title)}</span>
+              ${statusBadge}
+            </div>
+            ${r.fileName && r.fileName !== r.title ? `<div style="font-size:11px; color:var(--ink-secondary);">${escapeHtml(r.fileName)}</div>` : ''}
+            ${uriNotice}
+          </td>
+          <td><span class="pixel-badge" style="font-size:9px;">${escapeHtml(r.resourceType || 'Doc')}</span></td>
+          <td>${escapeHtml(r.folderName || 'General')}</td>
+          <td>${tagsHtml || '<span style="font-size:11px;color:var(--ink-secondary);">—</span>'}</td>
+          <td style="font-size:11.5px; color:var(--ink-secondary);">
+            <div>${new Date(r.updatedAt || r.createdAt || Date.now()).toLocaleDateString()}</div>
+            <div>${r.sizeBytes ? formatBytes(r.sizeBytes) : ''}</div>
+          </td>
+          <td style="text-align:right; white-space:nowrap;">
+            <div style="display:inline-flex; gap:4px;">
+              <button class="pixel-btn" style="padding:3px 7px; font-size:10px;" data-preview-res="${escapeHtml(r.id)}">OPEN</button>
+              <button class="pixel-btn" style="padding:3px 7px; font-size:10px;" data-fav-res="${escapeHtml(r.id)}">${r.isFavorite ? '★' : '☆'}</button>
+              <button class="pixel-btn" style="padding:3px 7px; font-size:10px; color:var(--danger); border-color:var(--danger);" data-del-res="${escapeHtml(r.id)}">DEL</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  if (loadMoreWrap) {
+    loadMoreWrap.style.display = filtered.length > visible.length ? 'flex' : 'none';
+    const remEl = document.getElementById('pagination-remaining');
+    if (remEl) remEl.textContent = `Showing ${visible.length} of ${filtered.length}`;
+  }
+
+  tbody.querySelectorAll('[data-select-res]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      if (cb.checked) selectedResourceIds.add(cb.dataset.selectRes);
+      else selectedResourceIds.delete(cb.dataset.selectRes);
+      renderBulkBar();
+    });
+  });
+
+  tbody.querySelectorAll('[data-preview-res]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const r = resources.find((item) => item.id === el.dataset.previewRes);
+      if (r) previewCtrl.openPreview(r);
+    });
+  });
+
+  tbody.querySelectorAll('[data-fav-res]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const r = resources.find((item) => item.id === btn.dataset.favRes);
+      if (!r) return;
+      r.isFavorite = !r.isFavorite;
+      r.updatedAt = Date.now();
+      if (currentUser) await upsertResourceRecord(currentUser.uid, r);
+      scheduleVaultSync();
+      renderAll();
+    });
+  });
+
+  tbody.querySelectorAll('[data-del-res]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const r = resources.find((item) => item.id === btn.dataset.delRes);
+      if (!r) return;
+      const ok = await openConfirmDialog('Delete Resource?', `Delete "${r.title}" from Firestore and Firebase Storage?`);
+      if (ok) await executeDeleteResources([r.id]);
+    });
+  });
+
+  renderBulkBar();
+}
+
+function renderUploadQueue(items, summary) {
+  const panel = document.getElementById('upload-queue-panel');
+  const listEl = document.getElementById('upload-queue-list');
+  const summaryEl = document.getElementById('upload-queue-summary');
+  if (!panel || !listEl || !summaryEl) return;
+
+  if (items.length === 0) {
+    panel.style.display = 'none';
+    return;
+  }
+
+  panel.style.display = 'block';
+  summaryEl.textContent = `Batch ${summary.overallProgress}% • ${summary.completed} completed • ${summary.pending} pending • ${summary.failed} failed`;
+
+  listEl.innerHTML = items
+    .map((item) => {
+      const statusLabel = item.status.replace('_', ' ').toUpperCase();
+      return `
+      <div class="queue-item">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <div>
+            <strong>${escapeHtml(item.fileName)}</strong>
+            <span class="pixel-badge" style="font-size:8.5px; margin-left:4px;">${escapeHtml(item.fileType)}</span>
+            <span style="font-size:11px; color:var(--ink-secondary); margin-left:6px;">${formatBytes(item.sizeBytes)} → 📁 ${escapeHtml(item.folder.name)}</span>
+          </div>
+          <div style="display:flex; gap:5px; align-items:center;">
+            <span class="pixel-badge ${item.status === 'completed' ? 'badge-mint' : item.status === 'failed' ? 'badge-danger' : 'badge-lavender'}" style="font-size:8.5px;">${statusLabel}</span>
+            ${
+              item.isDuplicatePrompt
+                ? `<button class="pixel-btn pixel-btn-pink" style="padding:2px 6px; font-size:10px;" data-dup-version="${escapeHtml(item.id)}">UPLOAD NEW VERSION</button>
+                   <button class="pixel-btn" style="padding:2px 6px; font-size:10px;" data-dup-skip="${escapeHtml(item.id)}">SKIP</button>`
+                : ''
+            }
+            ${
+              item.status === 'failed' || item.status === 'cancelled'
+                ? `<button class="pixel-btn pixel-btn-pink" style="padding:2px 6px; font-size:10px;" data-retry-uq="${escapeHtml(item.id)}">RETRY</button>`
+                : ''
+            }
+            ${
+              item.status === 'pending' || item.status === 'uploading'
+                ? `<button class="pixel-btn" style="padding:2px 6px; font-size:10px;" data-cancel-uq="${escapeHtml(item.id)}">CANCEL</button>`
+                : ''
+            }
+          </div>
+        </div>
+        <div class="queue-progress-track"><div class="queue-progress-fill" style="width:${item.progress}%"></div></div>
+        ${item.error ? `<div style="font-size:11.5px; color:var(--danger);">${escapeHtml(item.error)}</div>` : ''}
+      </div>
+    `;
+    })
+    .join('');
+
+  listEl.querySelectorAll('[data-dup-version]').forEach((btn) => {
+    btn.addEventListener('click', () => uploadManager.approveDuplicateAsNewVersion(btn.dataset.dupVersion));
+  });
+  listEl.querySelectorAll('[data-dup-skip]').forEach((btn) => {
+    btn.addEventListener('click', () => uploadManager.skipDuplicate(btn.dataset.dupSkip));
+  });
+  listEl.querySelectorAll('[data-retry-uq]').forEach((btn) => {
+    btn.addEventListener('click', () => uploadManager.retryItem(btn.dataset.retryUq));
+  });
+  listEl.querySelectorAll('[data-cancel-uq]').forEach((btn) => {
+    btn.addEventListener('click', () => uploadManager.cancelItem(btn.dataset.cancelUq));
+  });
+}
+
+function renderAll() {
+  renderSyncBadge();
+  renderFolderTree();
+  renderBreadcrumbsAndSubfolders();
+  renderResourceTable();
+}
+
+// Navigation
+function switchView(viewMode) {
+  activeViewMode = viewMode;
+  if (viewMode !== 'folder') activeFolderId = null;
+
+  document.querySelectorAll('.sidebar-item').forEach((s) => s.classList.remove('active'));
+  document.querySelector(`[data-nav-view="${viewMode}"]`)?.classList.add('active');
+
+  const libSec = document.getElementById('view-library');
+  const mimiSec = document.getElementById('view-mimi');
+  const titleEl = document.getElementById('view-title');
+  const subEl = document.getElementById('view-subtitle');
+
+  if (viewMode === 'mimi') {
+    libSec.style.display = 'none';
+    mimiSec.style.display = 'block';
+    titleEl.textContent = 'MIMI AI COMPANION';
+    subEl.textContent = 'Grounded Gemini assistant connected to your Diary75 library & persistent memory';
+  } else {
+    libSec.style.display = 'block';
+    mimiSec.style.display = 'none';
+    const titles = {
+      all: ['ALL RESOURCES', 'Synced in real-time with Diary75 Android & Firebase Storage'],
+      favorites: ['FAVORITE RESOURCES', 'Starred study materials and key references'],
+      recent: ['RECENTLY ADDED', 'Uploaded or created in the last 7 days'],
+      modified: ['RECENTLY MODIFIED', 'Updated in the last 7 days'],
+    };
+    const [t, s] = titles[viewMode] || titles.all;
+    titleEl.textContent = t;
+    subEl.textContent = s;
+  }
+
+  document.getElementById('sidebar')?.classList.remove('open');
+  renderAll();
+}
+
+function openFolderView(folderId) {
+  const folder = folders.find((f) => f.id === folderId);
+  if (!folder) return;
+  activeViewMode = 'folder';
+  activeFolderId = folderId;
+  expandedFolderIds.add(folderId);
+
+  document.querySelectorAll('.sidebar-item').forEach((s) => s.classList.remove('active'));
+  document.getElementById('view-library').style.display = 'block';
+  document.getElementById('view-mimi').style.display = 'none';
+  document.getElementById('view-title').textContent = `${folder.icon || '📁'} ${folder.name.toUpperCase()}`;
+  document.getElementById('view-subtitle').textContent = folder.description || 'Nested collection synced across devices';
+  document.getElementById('sidebar')?.classList.remove('open');
+  renderAll();
+}
+
+// Folder Modal
+let editingFolderId = null;
+function openFolderModal(folderToEdit = null, defaultParentId = null) {
+  editingFolderId = folderToEdit?.id || null;
+  const modal = document.getElementById('folder-modal');
+  const titleEl = document.getElementById('folder-modal-title');
+  const nameInput = document.getElementById('folder-name-input');
+  const descInput = document.getElementById('folder-desc-input');
+  const iconSelect = document.getElementById('folder-icon-select');
+  const parentSelect = document.getElementById('folder-parent-select');
+
+  titleEl.textContent = folderToEdit ? 'EDIT / MOVE FOLDER' : 'CREATE NEW FOLDER';
+  nameInput.value = folderToEdit?.name || '';
+  descInput.value = folderToEdit?.description || '';
+
+  iconSelect.innerHTML = FOLDER_ICON_CHOICES.map(
+    (ic) => `<option value="${ic}" ${(folderToEdit?.icon || '📁') === ic ? 'selected' : ''}>${ic}</option>`
+  ).join('');
+
+  parentSelect.innerHTML = `<option value="">(Root Level)</option>` +
+    folders
+      .filter((f) => !editingFolderId || !isDescendantOrSelf(folders, f.id, editingFolderId))
+      .map(
+        (f) =>
+          `<option value="${escapeHtml(f.id)}" ${(folderToEdit ? folderToEdit.parentId : defaultParentId) === f.id ? 'selected' : ''}>${escapeHtml(f.icon || '📁')} ${escapeHtml(f.name)}</option>`
+      )
+      .join('');
+
+  modal.style.display = 'flex';
+  nameInput.focus();
+}
+
+async function saveFolderModal() {
+  const name = document.getElementById('folder-name-input')?.value.trim();
+  const description = document.getElementById('folder-desc-input')?.value.trim() || '';
+  const icon = document.getElementById('folder-icon-select')?.value || '📁';
+  const parentId = document.getElementById('folder-parent-select')?.value || null;
+
+  if (!name) {
+    showToast('Folder name is required.', 'error');
+    return;
+  }
+
+  if (editingFolderId) {
+    const f = folders.find((item) => item.id === editingFolderId);
+    if (f) {
+      if (parentId && isDescendantOrSelf(folders, parentId, f.id)) {
+        showToast('Cannot move a folder inside itself or its descendant.', 'error');
+        return;
+      }
+      f.name = name;
+      f.description = description;
+      f.icon = icon;
+      f.parentId = parentId;
+      f.updatedAt = Date.now();
+      // Keep Android folderName updated on direct child resources
+      for (const r of resources) {
+        if (r.folderId === f.id) r.folderName = f.name;
+      }
+    }
+  } else {
+    const now = Date.now();
+    const folder = {
+      id: `folder_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      parentId,
+      icon,
+      description,
+      createdAt: now,
+      updatedAt: now,
+    };
+    folders.push(folder);
+    if (parentId) expandedFolderIds.add(parentId);
+    activeFolderId = folder.id;
+    activeViewMode = 'folder';
+  }
+
+  document.getElementById('folder-modal').style.display = 'none';
+  await flushVaultSyncNow();
+  renderAll();
+  showToast('Folder saved and synced!', 'success');
+}
+
+// Upload / Link / Note Modals
+function openUploadModal() {
+  const folderSelect = document.getElementById('upload-folder');
+  const activeFolder = getActiveFolderObject();
+  if (folderSelect) {
+    folderSelect.innerHTML = folders
+      .map(
+        (f) =>
+          `<option value="${escapeHtml(f.id)}" ${f.id === activeFolder.id ? 'selected' : ''}>${escapeHtml(f.icon || '📁')} ${escapeHtml(f.name)}</option>`
+      )
+      .join('');
+  }
+  document.getElementById('upload-modal').style.display = 'flex';
+}
+
+function openCreateNoteOrLinkModal(mode = 'Note') {
+  const modal = document.getElementById('note-link-modal');
+  const typeSel = document.getElementById('nl-type');
+  const folderSel = document.getElementById('nl-folder');
+  const activeFolder = getActiveFolderObject();
+
+  if (typeSel) typeSel.value = mode;
+  if (folderSel) {
+    folderSel.innerHTML = folders
+      .map(
+        (f) =>
+          `<option value="${escapeHtml(f.id)}" ${f.id === activeFolder.id ? 'selected' : ''}>${escapeHtml(f.icon || '📁')} ${escapeHtml(f.name)}</option>`
+      )
+      .join('');
+  }
+  toggleNoteLinkFields();
+  modal.style.display = 'flex';
+}
+
+function toggleNoteLinkFields() {
+  const mode = document.getElementById('nl-type')?.value || 'Note';
+  document.getElementById('nl-url-group').style.display = mode === 'Link' ? 'flex' : 'none';
+  document.getElementById('nl-body-group').style.display = 'flex';
+}
+
+async function saveNoteOrLink() {
+  if (!currentUser) {
+    showToast('Sign in with Google first so notes & links sync to Firestore.', 'error');
+    return;
+  }
+  const mode = document.getElementById('nl-type')?.value || 'Note';
+  const title = document.getElementById('nl-title')?.value.trim();
+  const folderId = document.getElementById('nl-folder')?.value || 'folder_general';
+  const folderObj = folders.find((f) => f.id === folderId) || getActiveFolderObject();
+  const urlVal = document.getElementById('nl-url')?.value.trim() || '';
+  const bodyVal = document.getElementById('nl-body')?.value || '';
+  const tagsArr = (document.getElementById('nl-tags')?.value || '')
+    .split(',')
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  if (!title) {
+    showToast('Please enter a title.', 'error');
+    return;
+  }
+  if (mode === 'Link' && !isWebDownloadUrl(urlVal)) {
+    showToast('Please enter a valid http:// or https:// URL.', 'error');
+    return;
+  }
+
+  const now = Date.now();
+  const item = {
+    id: `res_${now}_${Math.random().toString(36).slice(2, 6)}`,
+    title,
+    fileName: '',
+    resourceType: mode,
+    mimeType: mode === 'Link' ? 'text/uri-list' : 'text/markdown',
+    fileExtension: mode === 'Link' ? 'url' : 'md',
+    sizeBytes: new Blob([bodyVal]).size,
+    category: folderObj.name,
+    folderId: folderObj.id,
+    folderName: folderObj.name,
+    tags: tagsArr,
+    tagsCsv: tagsArr.join(','),
+    urlOrUri: mode === 'Link' ? urlVal : '',
+    storagePath: '',
+    summaryNotes: bodyVal,
+    allowMimiAccess: true,
+    isFavorite: false,
+    createdAt: now,
+    updatedAt: now,
+    uploadStatus: 'completed',
+    extractionStatus: mode === 'Note' ? 'extracted' : 'metadata_only',
+    extractionError: '',
+  };
+
+  resources.unshift(item);
+  if (mode === 'Note') {
+    extractedCache.set(item.id, {
+      resourceId: item.id,
+      extractionStatus: 'extracted',
+      extractedText: bodyVal,
+      updatedAt: now,
+    });
+    await saveExtractedContent(currentUser.uid, item.id, {
+      status: 'extracted',
+      text: bodyVal,
+      error: '',
+      meta: {},
+    }).catch(() => {});
+  }
+  await upsertResourceRecord(currentUser.uid, item);
+  await flushVaultSyncNow();
+
+  document.getElementById('nl-title').value = '';
+  document.getElementById('nl-url').value = '';
+  document.getElementById('nl-body').value = '';
+  document.getElementById('nl-tags').value = '';
+  document.getElementById('note-link-modal').style.display = 'none';
+  renderAll();
+  showToast(`${mode} saved and synced!`, 'success');
+}
+
+// Diagnostics Modal
+function openDiagnosticsModal() {
+  const modal = document.getElementById('diag-modal');
+  const body = document.getElementById('diag-modal-body');
+  const mimiStat = mimiCtrl.getStatus();
+
+  const rows = [
+    ['Firebase Project', diagnostics.projectId, diagnostics.firebaseInitialized],
+    ['Firestore Database ID', diagnostics.databaseId, diagnostics.firebaseInitialized],
+    ['Google Authentication', currentUser ? `Signed in as ${currentUser.email}` : (diagnostics.authError || 'Not signed in'), Boolean(currentUser)],
+    ['Vault Real-Time Sync', diagnostics.vaultSyncError || diagnostics.vaultSyncStatus, diagnostics.vaultSyncStatus === 'connected'],
+    ['Mimi Gemini Runtime', mimiStat.configured ? `Active (${mimiStat.model})` : 'GEMINI_API_KEY missing in Settings > Secrets', mimiStat.configured],
+    ['Firebase App Check', diagnostics.appCheckInitialized ? 'Configured' : 'Optional (FIREBASE_APP_CHECK_SITE_KEY not set)', diagnostics.appCheckInitialized],
+  ];
+
+  const warningsHtml =
+    diagnostics.subcollectionWarnings.length > 0
+      ? `<div class="preview-notice" style="margin-top:8px;">
+          <strong>Firestore Rules Notice:</strong> Some subcollections returned warnings:<br>
+          <code>${escapeHtml(diagnostics.subcollectionWarnings.join(' | '))}</code><br>
+          <span style="font-size:11.5px;">Ensure Firestore rules allow <code>match /users/{userId}/{document=**} { allow read, write: if request.auth != null && request.auth.uid == userId; }</code></span>
+        </div>`
+      : '';
+
+  body.innerHTML =
+    rows
+      .map(
+        ([k, v, ok]) => `
+        <div class="memory-item">
+          <div>
+            <div style="font-family:var(--font-accent); font-size:10px; color:var(--deep-cherry);">${escapeHtml(k)}</div>
+            <div style="font-size:12.5px;">${escapeHtml(String(v))}</div>
+          </div>
+          <span class="pixel-badge ${ok ? 'badge-mint' : 'badge-danger'}">${ok ? 'OK' : 'CHECK'}</span>
+        </div>`
+      )
+      .join('') + warningsHtml;
+
+  modal.style.display = 'flex';
+}
+
+// Starter Folder Modal
+function openStarterFoldersModal() {
+  const modal = document.getElementById('starter-modal');
+  const listEl = document.getElementById('starter-list');
+  listEl.innerHTML = STARTER_FOLDER_TEMPLATES.map(
+    (tpl) => `
+    <label style="display:flex; align-items:flex-start; gap:8px; padding:6px; border:1px solid var(--border-subtle); cursor:pointer;">
+      <input type="checkbox" value="${escapeHtml(tpl.name)}" checked style="margin-top:3px;">
+      <div>
+        <strong>${escapeHtml(tpl.icon)} ${escapeHtml(tpl.name)}</strong>
+        ${tpl.children?.length ? `<div style="font-size:11px; color:var(--ink-secondary);">Includes: ${tpl.children.map((c) => c.name).join(', ')}</div>` : ''}
+      </div>
+    </label>`
+  ).join('');
+  modal.style.display = 'flex';
+}
+
+// Attach Resource Modal for Mimi
+function openMimiAttachModal() {
+  const modal = document.getElementById('attach-modal');
+  const listEl = document.getElementById('attach-resource-list');
+  listEl.innerHTML =
+    resources.length === 0
+      ? '<div style="font-size:12px; color:var(--ink-secondary);">No resources in library yet.</div>'
+      : resources
+          .slice(0, 60)
+          .map(
+            (r) => `
+        <div class="memory-item">
+          <div>
+            <strong>${escapeHtml(r.title)}</strong>
+            <div style="font-size:11px; color:var(--ink-secondary);">${escapeHtml(r.resourceType)} • 📁 ${escapeHtml(r.folderName || 'General')}</div>
+          </div>
+          <button class="pixel-btn pixel-btn-pink" style="padding:3px 8px; font-size:11px;" data-attach-id="${escapeHtml(r.id)}">ATTACH</button>
+        </div>`
+          )
+          .join('');
+
+  listEl.querySelectorAll('[data-attach-id]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      mimiCtrl.attachResource(btn.dataset.attachId);
+      modal.style.display = 'none';
+    });
+  });
+
+  modal.style.display = 'flex';
+}
+
+// Boot Sequence
+window.addEventListener('DOMContentLoaded', async () => {
+  await initFirebase();
+  await mimiCtrl.checkServerStatus();
+  mimiCtrl.bindUiEvents();
+
+  subscribeAuth(async (user) => {
+    currentUser = user;
+    if (user) {
+      vaultLoadedOnce = false;
+      subscribeDiaryVault(
+        user.uid,
+        (vault) => {
+          resources = vault.resources;
+          folders = ensureFolderIntegrity(vault.folders, resources);
+          vaultLoadedOnce = true;
+          renderAll();
+        },
+        (err) => {
+          showToast(`Firestore sync notice: ${err?.message || 'Unknown error'}`, 'error');
+          renderSyncBadge();
+        }
+      );
+      await mimiCtrl.loadUserMimiState();
+    } else {
+      resources = [];
+      folders = createDefaultBaseFolders();
+      extractedCache.clear();
+      await mimiCtrl.loadUserMimiState();
+      renderAll();
+    }
+  });
+
+  // Wire Auth Button
+  document.getElementById('auth-btn')?.addEventListener('click', async () => {
+    if (currentUser) {
+      await signOutUser();
+      showToast('Signed out cleanly.', 'info');
+    } else {
+      try {
+        await signInWithGoogle();
+        showToast('Signed in with Google!', 'success');
+      } catch (err) {
+        const msg = err?.code === 'auth/unauthorized-domain'
+          ? `Add "${window.location.hostname}" to Firebase Console > Authentication > Settings > Authorized domains.`
+          : err?.message || 'Google Sign-In failed.';
+        showToast(msg, 'error');
+      }
+    }
+  });
+
+  // Navigation & Theme
+  document.querySelectorAll('[data-nav-view]').forEach((btn) => {
+    btn.addEventListener('click', () => switchView(btn.dataset.navView));
+  });
+  document.getElementById('theme-toggle-btn')?.addEventListener('click', () => {
+    if (document.body.getAttribute('data-theme') === 'dark') document.body.removeAttribute('data-theme');
+    else document.body.setAttribute('data-theme', 'dark');
+  });
+  document.getElementById('mobile-menu-btn')?.addEventListener('click', () => {
+    document.getElementById('sidebar')?.classList.toggle('open');
+  });
+
+  // Folder Controls
+  document.getElementById('new-folder-btn')?.addEventListener('click', () => openFolderModal(null, activeFolderId));
+  document.getElementById('starter-folders-btn')?.addEventListener('click', openStarterFoldersModal);
+  document.getElementById('save-folder-btn')?.addEventListener('click', saveFolderModal);
+  document.getElementById('folder-search-input')?.addEventListener('input', (e) => {
+    folderSearchQuery = e.target.value;
+    renderFolderTree();
+  });
+  document.getElementById('folder-sort-select')?.addEventListener('change', (e) => {
+    folderSortMode = e.target.value;
+    renderFolderTree();
+  });
+  document.getElementById('apply-starter-btn')?.addEventListener('click', async () => {
+    const selected = Array.from(document.querySelectorAll('#starter-list input:checked')).map((el) => el.value);
+    const { folders: updated, createdCount } = applyStarterTemplates(folders, selected);
+    folders = updated;
+    document.getElementById('starter-modal').style.display = 'none';
+    if (createdCount > 0) {
+      await flushVaultSyncNow();
+      renderAll();
+      showToast(`Added ${createdCount} starter folder(s) without duplicating existing ones.`, 'success');
+    } else {
+      showToast('All selected starter folders already exist.', 'info');
+    }
+  });
+
+  // Search, Filters, Sort, Pagination
+  document.getElementById('search-input')?.addEventListener('input', (e) => {
+    searchQuery = e.target.value;
+    renderResourceTable();
+  });
+  document.querySelectorAll('[data-filter-type]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      activeFilterType = btn.dataset.filterType;
+      document.querySelectorAll('[data-filter-type]').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      renderResourceTable();
+    });
+  });
+  document.getElementById('sort-select')?.addEventListener('change', (e) => {
+    const [field, dir] = e.target.value.split(':');
+    sortField = field;
+    sortDir = dir;
+    renderResourceTable();
+  });
+  document.getElementById('select-all-cb')?.addEventListener('change', (e) => {
+    const visible = getFilteredResources().slice(0, visiblePageLimit);
+    if (e.target.checked) visible.forEach((r) => selectedResourceIds.add(r.id));
+    else selectedResourceIds.clear();
+    renderResourceTable();
+  });
+  document.getElementById('load-more-btn')?.addEventListener('click', () => {
+    visiblePageLimit += 50;
+    renderResourceTable();
+  });
+
+  // Bulk Actions
+  document.getElementById('bulk-move-btn')?.addEventListener('click', async () => {
+    const targetId = document.getElementById('bulk-move-folder')?.value;
+    const targetFolder = folders.find((f) => f.id === targetId);
+    if (!targetFolder) return;
+    for (const r of resources) {
+      if (selectedResourceIds.has(r.id)) {
+        r.folderId = targetFolder.id;
+        r.folderName = targetFolder.name;
+        r.updatedAt = Date.now();
+        if (currentUser) await upsertResourceRecord(currentUser.uid, r);
+      }
+    }
+    selectedResourceIds.clear();
+    await flushVaultSyncNow();
+    renderAll();
+    showToast(`Moved selected files to "${targetFolder.name}".`, 'success');
+  });
+
+  document.getElementById('bulk-delete-btn')?.addEventListener('click', async () => {
+    const count = selectedResourceIds.size;
+    if (count === 0) return;
+    const ok = await openConfirmDialog('Bulk Delete Resources?', `Delete ${count} selected resource(s) permanently from Firestore & Storage?`);
+    if (ok) {
+      await executeDeleteResources(Array.from(selectedResourceIds));
+      showToast(`Deleted ${count} resource(s).`, 'info');
+    }
+  });
+
+  document.getElementById('bulk-download-btn')?.addEventListener('click', async () => {
+    const selected = resources.filter((r) => selectedResourceIds.has(r.id) && (r.storagePath || isWebDownloadUrl(r.urlOrUri)));
+    if (selected.length === 0) {
+      showToast('No downloadable cloud files in selection.', 'info');
+      return;
+    }
+    for (const r of selected) {
+      await previewCtrl.triggerDownload(r);
+    }
+  });
+
+  // Upload & Drag/Drop (Both Modal and Inline Banner)
+  document.getElementById('open-upload-btn')?.addEventListener('click', openUploadModal);
+  document.getElementById('open-note-btn')?.addEventListener('click', () => openCreateNoteOrLinkModal('Note'));
+  document.getElementById('open-link-btn')?.addEventListener('click', () => openCreateNoteOrLinkModal('Link'));
+  document.getElementById('nl-type')?.addEventListener('change', toggleNoteLinkFields);
+  document.getElementById('save-nl-btn')?.addEventListener('click', saveNoteOrLink);
+
+  function setupDropTarget(el) {
+    if (!el) return;
+    el.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      el.classList.add('drag-over');
+    });
+    el.addEventListener('dragleave', () => el.classList.remove('drag-over'));
+    el.addEventListener('drop', (e) => {
+      e.preventDefault();
+      el.classList.remove('drag-over');
+      if (e.dataTransfer?.files?.length) {
+        const targetFolder = getActiveFolderObject();
+        uploadManager.enqueueFiles(e.dataTransfer.files, { folder: targetFolder });
+      }
+    });
+  }
+
+  setupDropTarget(document.getElementById('drop-zone'));
+  setupDropTarget(document.getElementById('inline-drop-banner'));
+
+  document.getElementById('inline-file-input')?.addEventListener('change', (e) => {
+    if (e.target.files?.length) {
+      uploadManager.enqueueFiles(e.target.files, { folder: getActiveFolderObject() });
+      e.target.value = '';
+    }
+  });
+
+  document.getElementById('modal-file-input')?.addEventListener('change', (e) => {
+    if (!e.target.files?.length) return;
+    const folderId = document.getElementById('upload-folder')?.value;
+    const folderObj = folders.find((f) => f.id === folderId) || getActiveFolderObject();
+    const tags = (document.getElementById('upload-tags')?.value || '')
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const allowDup = Boolean(document.getElementById('upload-allow-version')?.checked);
+
+    uploadManager.enqueueFiles(e.target.files, { folder: folderObj, tags, allowDuplicateVersion: allowDup });
+    e.target.value = '';
+    document.getElementById('upload-modal').style.display = 'none';
+  });
+
+  document.getElementById('clear-queue-btn')?.addEventListener('click', () => uploadManager.clearCompleted());
+
+  // Preview, Memory, Diagnostics, Attach Modals
+  document.getElementById('preview-close-btn')?.addEventListener('click', () => previewCtrl.closePreview());
+  document.getElementById('open-memory-btn')?.addEventListener('click', () => {
+    mimiCtrl.renderMemoryList();
+    document.getElementById('memory-modal').style.display = 'flex';
+  });
+  document.getElementById('mimi-diag-pill')?.addEventListener('click', openDiagnosticsModal);
+  document.getElementById('open-diag-btn')?.addEventListener('click', openDiagnosticsModal);
+  document.getElementById('mimi-attach-btn')?.addEventListener('click', openMimiAttachModal);
+
+  document.querySelectorAll('[data-close-modal]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.getElementById(btn.dataset.closeModal).style.display = 'none';
+    });
+  });
+
+  renderAll();
+});
