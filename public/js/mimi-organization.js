@@ -749,3 +749,117 @@ export function verifyLibraryIntegrity({ authoritativeVault }) {
     healthy: orphanResources.length === 0,
   };
 }
+
+export async function executeManagedOperation({
+  uid,
+  conversationId = '',
+  operationType = 'organization',
+  plan,
+  getAuthoritativeVault,
+  commitVaultDelta,
+  upsertResourceRecord,
+  saveActivityRecord,
+  consumeConfirmation = null,
+  opId = null,
+  moveDriveFile = null,
+  driveTokenValid = false,
+}) {
+  if (!uid) throw new Error('Sign in with Google required for managed operations.');
+  const operationId = opId || generateSecureOperationId();
+  const activityId = generateActivityId();
+  const now = Date.now();
+
+  const payloadHash = await computeCanonicalStateHash(
+    operationType,
+    (plan?.moves || []).map((m) => m.resourceId),
+    (plan?.foldersToCreate || []).map((f) => f.id),
+    plan?.existingResources || []
+  ).catch(() => 'hash_error');
+
+  if (typeof consumeConfirmation === 'function') {
+    try {
+      validateStateTransition('PLANNED', 'AWAITING_CONFIRMATION');
+      await consumeConfirmation(uid, operationId, operationType, plan?.moves?.map(m => m.resourceId), plan?.foldersToCreate?.map(f => f.id), payloadHash);
+    } catch (err) {
+      validateStateTransition('AWAITING_CONFIRMATION', 'FAILED');
+      const failedRecord = {
+        activityId,
+        operationId,
+        conversationId,
+        operationType,
+        payloadHash,
+        status: 'FAILED',
+        timestamp: now,
+        summary: `Confirmation failed or expired for ${operationType}`,
+        errorDetails: err?.message || 'Confirmation consumption failed.',
+        verificationResults: { verified: false, issues: [err?.message] },
+      };
+      await saveActivityRecord(uid, failedRecord).catch(() => {});
+      throw err;
+    }
+  }
+
+  validateStateTransition('AWAITING_CONFIRMATION', 'EXECUTING');
+  const executingRecord = {
+    activityId,
+    operationId,
+    conversationId,
+    operationType,
+    payloadHash,
+    status: 'EXECUTING',
+    timestamp: now,
+    startedAt: now,
+    summary: plan?.planSummary || `Executing ${operationType}`,
+    affectedResourceIds: (plan?.moves || []).map((m) => m.resourceId),
+    affectedFolderIds: (plan?.foldersToCreate || []).map((f) => f.id),
+    intendedSteps: plan?.moves?.map((m, idx) => ({ stepId: `step_${idx}`, action: 'move_resource', targetId: m.resourceId })) || [],
+    executedSteps: [],
+    firestoreStatus: 'pending',
+    driveStatus: 'pending',
+    beforeState: plan?.beforeState || {},
+    afterState: {},
+    verificationResults: {},
+    recoveryRequired: false,
+    errorDetails: '',
+  };
+  await saveActivityRecord(uid, executingRecord).catch(() => {});
+
+  try {
+    const result = await executeSafeOrganization({
+      uid,
+      conversationId,
+      plan,
+      getAuthoritativeVault,
+      commitVaultDelta,
+      upsertResourceRecord,
+      saveActivityRecord,
+      moveDriveFile,
+      driveTokenValid,
+    });
+
+    validateStateTransition('EXECUTING', 'VERIFYING');
+    const verifiedStatus = result.ok ? 'COMPLETED' : 'PARTIALLY_COMPLETED';
+    validateStateTransition('VERIFYING', verifiedStatus);
+
+    executingRecord.status = verifiedStatus;
+    executingRecord.firestoreStatus = 'success';
+    executingRecord.driveStatus = driveTokenValid ? 'success' : 'not_applicable';
+    executingRecord.completedAt = Date.now();
+    executingRecord.afterState = result.activity?.afterState || {};
+    executingRecord.verificationResults = result.verificationResults || { verified: result.ok };
+    executingRecord.executedSteps = executingRecord.intendedSteps.map((s) => ({ ...s, status: 'success', completedAt: Date.now() }));
+
+    await saveActivityRecord(uid, executingRecord);
+    return result;
+  } catch (err) {
+    executingRecord.status = 'RECOVERY_REQUIRED';
+    executingRecord.recoveryRequired = true;
+    executingRecord.recoveryReason = err?.message || 'Execution failed; authoritative state reconciliation required.';
+    executingRecord.errorDetails = err?.message || 'Execution error.';
+    executingRecord.firestoreStatus = 'failed';
+    executingRecord.driveStatus = 'failed';
+    await saveActivityRecord(uid, executingRecord).catch(() => {});
+    throw err;
+  }
+}
+
