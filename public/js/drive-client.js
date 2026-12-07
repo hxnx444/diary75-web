@@ -760,6 +760,17 @@ export async function renameDriveItem(driveFileId, newName) {
   return await res.json();
 }
 
+export async function getDriveItemMetadata(driveFileId) {
+  if (!driveFileId) return null;
+  const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?fields=id,name,mimeType,trashed,parents,webViewLink,md5Checksum,size`;
+  const res = await driveFetch(url);
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    throw new Error(await parseDriveError(res, 'Failed to read Drive item metadata'));
+  }
+  return await res.json();
+}
+
 export async function moveDriveItem(driveFileId, targetParentDriveId, previousParentDriveId = '') {
   if (!driveFileId || !targetParentDriveId) return null;
 
@@ -774,7 +785,7 @@ export async function moveDriveItem(driveFileId, targetParentDriveId, previousPa
 
   const params = new URLSearchParams({
     addParents: targetParentDriveId,
-    fields: 'id,parents',
+    fields: 'id,parents,trashed',
   });
   if (prevParents && prevParents !== targetParentDriveId) {
     params.set('removeParents', prevParents);
@@ -786,7 +797,11 @@ export async function moveDriveItem(driveFileId, targetParentDriveId, previousPa
   if (!res.ok) {
     throw new Error(await parseDriveError(res, 'Failed to move Drive item'));
   }
-  return await res.json();
+  const moved = await res.json();
+  if (!Array.isArray(moved?.parents) || !moved.parents.includes(targetParentDriveId)) {
+    throw new Error(`Google Drive move did not attach destination parent "${targetParentDriveId}" to file "${driveFileId}".`);
+  }
+  return moved;
 }
 
 // Destructive delete: callers MUST obtain explicit user confirmation before invoking this.

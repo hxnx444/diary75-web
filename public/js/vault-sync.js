@@ -288,6 +288,12 @@ export function mergeVaultPayload(latestCloudPayload = {}, ops = {}) {
   return nextPayload;
 }
 
+export function advanceMonotonicTimestamp(prevMs = 0, nowMs = Date.now()) {
+  const prev = Number(prevMs) || 0;
+  const now = Number(nowMs) || Date.now();
+  return prev >= now ? prev + 1 : now;
+}
+
 export function mergeVaultSummary(latestSummary = {}, nextPayload = {}) {
   const safeBase =
     latestSummary && typeof latestSummary === 'object' && !Array.isArray(latestSummary)
@@ -336,6 +342,37 @@ export async function runVaultDeltaTransaction({
   const fullPayload = mergeVaultPayload(latestPayload, { ...deltaOps, nowMs });
   const nextSummary = mergeVaultSummary(latestData.summary, fullPayload);
 
+  const resultResMap = new Map((fullPayload.resources || []).map((r) => [r.id, r]));
+  const resultFolderMap = new Map((fullPayload.folders || []).map((f) => [f.id, f]));
+  const appliedResourceIds = [];
+  const skippedResourceIds = [];
+  for (const req of deltaOps.upsertResources || []) {
+    if (!req?.id) continue;
+    const saved = resultResMap.get(req.id);
+    if (saved && (Number(saved.updatedAt) || 0) === (Number(req.updatedAt) || Number(req.createdAt) || 0)) {
+      appliedResourceIds.push(req.id);
+    } else if (saved && (Number(saved.updatedAt) || 0) > (Number(req.updatedAt) || 0)) {
+      skippedResourceIds.push(req.id);
+    } else if (saved) {
+      appliedResourceIds.push(req.id);
+    } else {
+      skippedResourceIds.push(req.id);
+    }
+  }
+  const appliedFolderIds = [];
+  const skippedFolderIds = [];
+  for (const req of deltaOps.upsertFolders || []) {
+    if (!req?.id) continue;
+    const saved = resultFolderMap.get(req.id);
+    if (saved && (Number(saved.updatedAt) || 0) > (Number(req.updatedAt) || 0)) {
+      skippedFolderIds.push(req.id);
+    } else if (saved) {
+      appliedFolderIds.push(req.id);
+    } else {
+      skippedFolderIds.push(req.id);
+    }
+  }
+
   const vaultDoc = {
     userId: uid,
     lastUpdatedEpochMs: nowMs,
@@ -350,5 +387,9 @@ export async function runVaultDeltaTransaction({
     skipped: false,
     vaultDoc,
     fullPayload,
+    appliedResourceIds,
+    skippedResourceIds,
+    appliedFolderIds,
+    skippedFolderIds,
   };
 }

@@ -37,14 +37,21 @@ export function expandSynonyms(tokens = []) {
 export function chunkExtractedText(text = '', chunkSize = 600, overlap = 100) {
   const clean = String(text || '').replace(/\r\n/g, '\n').trim();
   if (!clean) return [];
+  const safeChunkSize = Math.max(1, Math.floor(Number(chunkSize) || 600));
+  const safeOverlap = Math.max(0, Math.min(Math.floor(Number(overlap) || 0), safeChunkSize - 1));
   const chunks = [];
   let index = 0;
   let chunkIndex = 0;
   while (index < clean.length) {
-    const end = Math.min(index + chunkSize, clean.length);
+    const end = Math.min(index + safeChunkSize, clean.length);
     const chunkText = clean.slice(index, end);
-    const prevNewline = chunkText.lastIndexOf('\n');
-    const actualEnd = prevNewline > 200 ? index + prevNewline : end;
+    let actualEnd = end;
+    if (end < clean.length) {
+      const prevNewline = chunkText.lastIndexOf('\n');
+      if (prevNewline > safeOverlap && prevNewline > Math.floor(safeChunkSize / 3)) {
+        actualEnd = index + prevNewline;
+      }
+    }
     const sliceText = clean.slice(index, actualEnd).trim();
     if (sliceText) {
       chunks.push({
@@ -56,8 +63,9 @@ export function chunkExtractedText(text = '', chunkSize = 600, overlap = 100) {
       });
       chunkIndex++;
     }
-    index = actualEnd - overlap;
-    if (index < 0 || index >= clean.length) break;
+    if (actualEnd >= clean.length) break;
+    const nextIndex = actualEnd - safeOverlap;
+    index = nextIndex > index ? nextIndex : actualEnd;
   }
   return chunks;
 }

@@ -19,10 +19,25 @@ import {
   getActivityRecord,
   listActivityHistory,
   fetchAuthoritativeVault,
+  fetchAuthoritativeResourceRecord,
+  fetchAuthoritativeSearchIndexRecord,
+  reserveOperationTransaction,
+  updateActivityJournalStepTransaction,
+  upsertSearchIndexRecord,
+  deleteSearchIndexRecord,
+  saveConfirmationRecord,
+  cancelConfirmationRecord,
+  consumeConfirmationTransaction,
 } from './firebase-client.js';
 import {
+  executeManagedOperation,
   executeSafeOrganization,
   revertOrganizationActivity,
+  recoverInterruptedOperations,
+  buildOrganizationPlan,
+  generateSecureOperationId,
+  computeCanonicalStateHash,
+  normalizeOperationActionType,
 } from './mimi-organization.js';
 import {
   connectGoogleDrive,
@@ -35,6 +50,7 @@ import {
   subscribeDriveAuth,
   ensureDiary75RootFolder,
   ensureDriveFolderForLogicalFolder,
+  getDriveItemMetadata,
   renameDriveItem,
   moveDriveItem,
   deleteDriveItem,
@@ -300,10 +316,10 @@ async function ensureDriveReadyAndRoot() {
   return driveRootFolderId;
 }
 
-async function ensureDriveFolderReady(folderObj) {
+async function ensureDriveFolderReady(folderObj, folderPool = folders) {
   const rootId = await ensureDriveReadyAndRoot();
   const prevId = folderObj.driveFolderId || '';
-  const driveId = await ensureDriveFolderForLogicalFolder(folderObj, folders, rootId);
+  const driveId = await ensureDriveFolderForLogicalFolder(folderObj, folderPool, rootId);
   if (driveId && driveId !== prevId && currentUser && vaultLoadedOnce) {
     await flushVaultSyncNow({ upsertFolders: [folderObj], driveRootFolderId: rootId }).catch(() => {});
   }
@@ -425,78 +441,135 @@ const uploadManager = new UploadQueueManager({
   onQueueChange: (items, summary) => renderUploadQueue(items, summary),
 });
 
+function getManagedControllerDeps() {
+  return {
+    uid: currentUser?.uid || null,
+    getAuthoritativeVault: fetchAuthoritativeVault,
+    commitVaultDelta,
+    saveActivityRecord,
+    getActivityRecord,
+    reserveOperation: reserveOperationTransaction,
+    updateJournal: updateActivityJournalStepTransaction,
+    upsertResourceRecord,
+    deleteResourceRecord,
+    deleteStorageFile,
+    saveExtractedContent,
+    upsertSearchIndexRecord,
+    deleteSearchIndexRecord,
+    fetchResourceRecord: fetchAuthoritativeResourceRecord,
+    fetchSearchIndexRecord: fetchAuthoritativeSearchIndexRecord,
+    ensureDriveFolder: async (folderObj, folderPool = folders) => {
+      if (!hasValidDriveToken()) return '';
+      return await ensureDriveFolderReady(folderObj, folderPool);
+    },
+    moveDriveFile: async (driveFileId, targetFolderId, previousFolderId, context = {}) => {
+      if (!hasValidDriveToken()) {
+        return { skipped: true, reason: 'DRIVE_DISCONNECTED' };
+      }
+      const pool = Array.isArray(context.allFolders) && context.allFolders.length > 0 ? context.allFolders : folders;
+      const targetFolder = pool.find((f) => f.id === targetFolderId) || folders.find((f) => f.id === targetFolderId);
+      if (!targetFolder) {
+        throw new Error(`Target folder "${targetFolderId}" could not be resolved for Google Drive move.`);
+      }
+      const targetDriveFolderId = await ensureDriveFolderReady(targetFolder, pool);
+      if (!targetDriveFolderId) {
+        throw new Error(`Google Drive folder ID missing for "${targetFolder.name}" (${targetFolderId}).`);
+      }
+      const prevDriveFolderId =
+        context.previousDriveFolderId ||
+        (previousFolderId ? pool.find((f) => f.id === previousFolderId)?.driveFolderId || '' : '');
+      const moveRes = await moveDriveItem(driveFileId, targetDriveFolderId, prevDriveFolderId);
+      return {
+        moved: true,
+        driveFileId,
+        targetDriveFolderId,
+        parents: moveRes?.parents || [],
+      };
+    },
+    deleteDriveItem: async (driveFileId) => {
+      if (!hasValidDriveToken()) return;
+      await deleteDriveItem(driveFileId);
+    },
+    verifyDriveItem: async (driveFileId) => {
+      if (!hasValidDriveToken()) return null;
+      return await getDriveItemMetadata(driveFileId);
+    },
+    driveTokenValid: hasValidDriveToken(),
+    extractedCache,
+  };
+}
+
+async function refreshFromAuthoritativeVault() {
+  if (!currentUser) return;
+  try {
+    const refreshedVault = await fetchAuthoritativeVault(currentUser.uid);
+    if (Array.isArray(refreshedVault.resources)) {
+      resources = refreshedVault.resources;
+    }
+    if (Array.isArray(refreshedVault.folders)) {
+      folders = ensureFolderIntegrity(refreshedVault.folders, resources);
+    }
+  } catch (err) {
+    console.warn('Authoritative vault refresh notice:', err?.message || err);
+  }
+}
+
 const mimiCtrl = createMimiController({
   getUid: () => currentUser?.uid || null,
   getResources: () => resources,
   getFolders: () => folders,
   extractedCache,
-  onCreateFolder: async ({ name, parentId = null, description = '', icon = '📁' }) => {
-    const cleanName = String(name || '').trim();
-    if (!cleanName) throw new Error('Folder name is required.');
-    const existing = folders.find(
-      (f) => f.name.toLowerCase() === cleanName.toLowerCase() && (f.parentId || null) === (parentId || null)
-    );
-    if (existing) return existing;
-    const now = Date.now();
-    const folder = {
-      id: `folder_${now}_${Math.random().toString(36).slice(2, 6)}`,
-      name: cleanName,
-      parentId: parentId || null,
-      icon: icon || '📁',
-      description: description || '',
-      driveFolderId: '',
-      createdAt: now,
-      updatedAt: now,
-    };
-    folders.push(folder);
-    if (hasValidDriveToken()) {
-      await ensureDriveFolderReady(folder).catch((err) => {
-        console.warn('Drive folder sync notice:', err);
-      });
+  onCreateFolder: async ({ name, parentId = null, parentFolderNameOrId = null, description = '', icon = '📁', opId = null, conversationId = '' }) => {
+    const result = await executeManagedOperation({
+      ...getManagedControllerDeps(),
+      conversationId,
+      operationType: 'create_folder',
+      opId,
+      params: { name, parentId, parentFolderNameOrId, description, icon },
+      throwOnError: false,
+    });
+    if (!result.ok) {
+      throw new Error(result.error || 'Folder creation failed.');
     }
-    if (parentId) expandedFolderIds.add(parentId);
-    await flushVaultSyncNow({ upsertFolders: [folder] });
-    renderAll();
-    return folder;
-  },
-  onMoveResource: async (resourceId, targetFolderId) => {
-    const resObj = resources.find((r) => r.id === resourceId);
-    const targetFolder = folders.find((f) => f.id === targetFolderId);
-    if (!resObj || !targetFolder) throw new Error('Resource or target folder not found.');
-    if (resObj.driveFileId && hasValidDriveToken()) {
-      const targetDriveFolderId = await ensureDriveFolderReady(targetFolder);
-      await moveDriveItem(resObj.driveFileId, targetDriveFolderId, resObj.driveFolderId || '');
-      resObj.driveFolderId = targetDriveFolderId;
+    const created = result.createdFolder;
+    if (created && !folders.find((f) => f.id === created.id)) {
+      folders.push(created);
     }
-    resObj.folderId = targetFolder.id;
-    resObj.folderName = targetFolder.name;
-    resObj.category = targetFolder.name;
-    resObj.updatedAt = Date.now();
-    if (currentUser) await upsertResourceRecord(currentUser.uid, resObj);
-    await flushVaultSyncNow({ upsertResources: [resObj] });
+    if (created?.parentId) expandedFolderIds.add(created.parentId);
+    if (created?.id) expandedFolderIds.add(created.id);
     renderAll();
+    return result;
   },
-  onOrganizeResources: async (plan, convId = '') => {
+  onMoveResource: async (resourceId, targetFolderId, { opId = null, conversationId = '' } = {}) => {
+    const result = await executeManagedOperation({
+      ...getManagedControllerDeps(),
+      conversationId,
+      operationType: 'move_resource',
+      opId,
+      params: { resourceId, targetFolderIdOrName: targetFolderId },
+      throwOnError: false,
+    });
+    if (!result.ok) {
+      throw new Error(result.error || 'Move operation failed verification.');
+    }
+    if (Array.isArray(result.updatedResources)) {
+      for (const ur of result.updatedResources) {
+        const idx = resources.findIndex((r) => r.id === ur.id);
+        if (idx !== -1) resources[idx] = ur;
+        else resources.unshift(ur);
+        if (ur.folderId) expandedFolderIds.add(ur.folderId);
+      }
+    }
+    renderAll();
+    return result;
+  },
+  onOrganizeResources: async (plan, convId = '', opId = null) => {
     if (!currentUser) throw new Error('Sign in with Google to organize resources.');
     const result = await executeSafeOrganization({
-      uid: currentUser.uid,
+      ...getManagedControllerDeps(),
       conversationId: convId || mimiCtrl?.getActiveConvId?.() || '',
+      opId,
       plan,
-      getAuthoritativeVault: fetchAuthoritativeVault,
-      commitVaultDelta,
-      upsertResourceRecord,
-      saveActivityRecord,
-      moveDriveFile: async (driveFileId, targetFolderId, previousFolderId) => {
-        if (!hasValidDriveToken()) return;
-        const targetFolder = folders.find((f) => f.id === targetFolderId);
-        if (!targetFolder) return;
-        const targetDriveFolderId = await ensureDriveFolderReady(targetFolder);
-        const prevDriveFolderId = previousFolderId
-          ? folders.find((f) => f.id === previousFolderId)?.driveFolderId || ''
-          : '';
-        await moveDriveItem(driveFileId, targetDriveFolderId, prevDriveFolderId);
-      },
-      driveTokenValid: hasValidDriveToken(),
     });
 
     if (result.ok) {
@@ -523,8 +596,9 @@ const mimiCtrl = createMimiController({
         'success'
       );
     } else {
+      await refreshFromAuthoritativeVault();
+      renderAll();
       if (result.successfulOperations?.length > 0) {
-        renderAll();
         showToast(
           `Partial organization: ${result.successfulOperations.length} succeeded, but issues occurred: ${result.error || 'check activity log'}`,
           'info'
@@ -535,73 +609,91 @@ const mimiCtrl = createMimiController({
     }
     return result;
   },
-  onUndoOrganization: async (activityId) => {
+  onUndoOrganization: async (activityId, convId = '', opId = null) => {
     if (!currentUser) throw new Error('Sign in with Google to undo an activity.');
     const result = await revertOrganizationActivity({
-      uid: currentUser.uid,
+      ...getManagedControllerDeps(),
+      conversationId: convId || mimiCtrl?.getActiveConvId?.() || '',
+      opId,
       activityId,
-      getActivityRecord,
-      getAuthoritativeVault: fetchAuthoritativeVault,
-      commitVaultDelta,
-      upsertResourceRecord,
-      saveActivityRecord,
+      throwOnError: false,
     });
     if (result.ok) {
-      const refreshedVault = await fetchAuthoritativeVault(currentUser.uid);
-      if (Array.isArray(refreshedVault.resources)) {
-        resources = refreshedVault.resources;
-      }
+      await refreshFromAuthoritativeVault();
       renderAll();
       showToast(`Reverted ${result.revertedCount} resource(s).`, 'info');
     }
     return result;
   },
-  onCreateNote: async ({ title, content, folderId = 'folder_general', tags = [] }) => {
-    const folderObj = folders.find((f) => f.id === folderId) || getActiveFolderObject();
-    const now = Date.now();
-    const note = {
-      id: `res_${now}_${Math.random().toString(36).slice(2, 6)}`,
-      title: String(title || 'Untitled Note').trim(),
-      fileName: '',
-      resourceType: 'Note',
-      mimeType: 'text/markdown',
-      fileExtension: 'md',
-      sizeBytes: new Blob([content || '']).size,
-      category: folderObj.name,
-      folderId: folderObj.id,
-      folderName: folderObj.name,
-      tags,
-      tagsCsv: tags.join(','),
-      urlOrUri: '',
-      storagePath: '',
-      summaryNotes: content || '',
-      allowMimiAccess: true,
-      isFavorite: false,
-      createdAt: now,
-      updatedAt: now,
-      uploadStatus: 'completed',
-      extractionStatus: 'extracted',
-      extractionError: '',
-    };
-    resources.unshift(note);
-    extractedCache.set(note.id, {
-      resourceId: note.id,
-      extractionStatus: 'extracted',
-      extractedText: content || '',
-      updatedAt: now,
+  onCreateNote: async ({ title, content, folderId = 'folder_general', tags = [], sourceResourceIds = [], isStudySummary = false, opId = null, conversationId = '' }) => {
+    const operationType = isStudySummary ? 'save_study_summary' : 'create_note';
+    const result = await executeManagedOperation({
+      ...getManagedControllerDeps(),
+      conversationId,
+      operationType,
+      opId,
+      params: { title, content, summaryContent: content, folderId, tags, sourceResourceIds },
+      throwOnError: false,
     });
-    if (currentUser) {
-      await upsertResourceRecord(currentUser.uid, note);
-      await saveExtractedContent(currentUser.uid, note.id, {
-        status: 'extracted',
-        text: content || '',
-        error: '',
-        meta: {},
-      }).catch(() => {});
-      await flushVaultSyncNow({ upsertResources: [note] });
+    if (!result.ok) {
+      throw new Error(result.error || 'Could not save note cleanly.');
+    }
+    const note = result.createdNote;
+    if (note) {
+      extractedCache.set(note.id, {
+        resourceId: note.id,
+        extractionStatus: 'extracted',
+        extractedText: content || '',
+        updatedAt: note.updatedAt || Date.now(),
+      });
+      const idx = resources.findIndex((r) => r.id === note.id);
+      if (idx === -1) resources.unshift(note);
+      else resources[idx] = note;
     }
     renderAll();
-    return note;
+    return result;
+  },
+  onAddTags: async ({ resourceId, tags = [], opId = null, conversationId = '' }) => {
+    const result = await executeManagedOperation({
+      ...getManagedControllerDeps(),
+      conversationId,
+      operationType: 'add_tags',
+      opId,
+      params: { resourceId, tags },
+      throwOnError: false,
+    });
+    if (!result.ok) {
+      throw new Error(result.error || 'Could not add tags.');
+    }
+    if (Array.isArray(result.updatedResources)) {
+      for (const ur of result.updatedResources) {
+        const idx = resources.findIndex((r) => r.id === ur.id);
+        if (idx !== -1) resources[idx] = ur;
+      }
+    }
+    renderAll();
+    return result;
+  },
+  onToggleFavorite: async ({ resourceId, isFavorite, opId = null, conversationId = '' }) => {
+    const result = await executeManagedOperation({
+      ...getManagedControllerDeps(),
+      conversationId,
+      operationType: 'toggle_favorite',
+      opId,
+      params: { resourceId, isFavorite },
+      throwOnError: false,
+    });
+    if (!result.ok) {
+      throw new Error(result.error || 'Could not update favorite status.');
+    }
+    if (Array.isArray(result.updatedResources)) {
+      for (const ur of result.updatedResources) {
+        const idx = resources.findIndex((r) => r.id === ur.id);
+        if (idx !== -1) resources[idx] = ur;
+      }
+    }
+    renderAll();
+    return result;
   },
   onSaveResource: async (updated) => {
     const idx = resources.findIndex((r) => r.id === updated.id);
@@ -612,11 +704,127 @@ const mimiCtrl = createMimiController({
     }
     renderAll();
   },
-  onDeleteResourceConfirmed: async (resourceId) => {
-    await executeDeleteResources([resourceId]);
+  onPrepareDeleteConfirmation: async ({ targetType, targetId, targetName = '', reason = '', conversationId = '' }) => {
+    if (!currentUser) throw new Error('Sign in with Google required to delete items.');
+    const cleanId = String(targetId || '').trim();
+    if (!cleanId) throw new Error('Exact ID is required to prepare deletion.');
+    const vault = await fetchAuthoritativeVault(currentUser.uid);
+    const now = Date.now();
+    const opId = generateSecureOperationId();
+
+    let actionType = 'delete_resource';
+    let affectedResourceIds = [];
+    let targetFolderIds = [];
+    let verifiedTargetName = targetName;
+
+    if (targetType === 'folder') {
+      actionType = 'delete_folder';
+      if (cleanId === 'folder_general') throw new Error('The General root folder cannot be deleted.');
+      const folderObj = (vault.folders || []).find((f) => f.id === cleanId);
+      if (!folderObj) throw new Error(`Folder ID "${cleanId}" not found in authoritative library.`);
+      verifiedTargetName = folderObj.name;
+      const subtree = getDescendantFolderIds(vault.folders || [], cleanId);
+      affectedResourceIds = (vault.resources || []).filter((r) => subtree.has(r.folderId)).map((r) => r.id);
+      targetFolderIds = [cleanId];
+    } else {
+      actionType = 'delete_resource';
+      const resObj = (vault.resources || []).find((r) => r.id === cleanId);
+      if (!resObj) throw new Error(`Resource ID "${cleanId}" not found in authoritative library.`);
+      verifiedTargetName = resObj.title;
+      affectedResourceIds = [cleanId];
+      targetFolderIds = [];
+    }
+
+    const stateHash = await computeCanonicalStateHash(
+      actionType,
+      affectedResourceIds,
+      targetFolderIds,
+      vault.resources || [],
+      vault.folders || []
+    );
+    const expiresAt = now + 15 * 60 * 1000;
+    await saveConfirmationRecord(currentUser.uid, {
+      opId,
+      actionType,
+      affectedResourceIds,
+      targetFolderIds,
+      stateHash,
+      createdAt: now,
+      expiresAt,
+    });
+    await saveActivityRecord(currentUser.uid, {
+      activityId: opId,
+      operationId: opId,
+      conversationId,
+      operationType: actionType,
+      payloadHash: stateHash,
+      status: 'AWAITING_CONFIRMATION',
+      lifecycleState: 'AWAITING_CONFIRMATION',
+      timestamp: now,
+      createdAt: now,
+      updatedAt: now,
+      summary: `Awaiting confirmation to delete ${targetType} "${verifiedTargetName}"`,
+      affectedResourceIds,
+      affectedFolderIds: targetFolderIds,
+      targetResourceIds: affectedResourceIds,
+      targetFolderIds,
+      confirmationStatus: 'PENDING',
+    }).catch(() => {});
+
+    return {
+      opId,
+      actionType,
+      targetType,
+      targetId: cleanId,
+      targetName: verifiedTargetName,
+      affectedResourceIds,
+      targetFolderIds,
+      stateHash,
+      expiresAt,
+      reason: reason || 'Requested via Mimi assistant',
+    };
   },
-  onDeleteFolderConfirmed: async (folderId) => {
-    await executeDeleteFolder(folderId);
+  onCancelDeleteConfirmation: async ({ opId }) => {
+    if (!currentUser || !opId) return;
+    await cancelConfirmationRecord(currentUser.uid, opId);
+    const existing = await getActivityRecord(currentUser.uid, opId).catch(() => null);
+    if (existing && existing.status === 'AWAITING_CONFIRMATION') {
+      await saveActivityRecord(currentUser.uid, {
+        ...existing,
+        status: 'CANCELLED',
+        lifecycleState: 'CANCELLED',
+        confirmationStatus: 'CANCELLED',
+        updatedAt: Date.now(),
+      }).catch(() => {});
+    }
+  },
+  onDeleteResourceConfirmed: async (arg) => {
+    const resourceId = typeof arg === 'string' ? arg : arg?.targetId;
+    const opId = typeof arg === 'object' ? arg?.opId : null;
+    const conversationId = typeof arg === 'object' ? arg?.conversationId || '' : '';
+    return await executeDeleteResources([resourceId], { opId, conversationId });
+  },
+  onDeleteFolderConfirmed: async (arg) => {
+    const folderId = typeof arg === 'string' ? arg : arg?.targetId;
+    const opId = typeof arg === 'object' ? arg?.opId : null;
+    const conversationId = typeof arg === 'object' ? arg?.conversationId || '' : '';
+    return await executeDeleteFolder(folderId, { opId, conversationId });
+  },
+  onRecoverInterruptedOperations: async () => {
+    if (!currentUser) return { checked: 0, recovered: [], needsUserAction: [], items: [] };
+    const report = await recoverInterruptedOperations({
+      ...getManagedControllerDeps(),
+      listActivityHistory,
+    });
+    if (report.recovered.length > 0) {
+      await refreshFromAuthoritativeVault();
+      renderAll();
+      showToast(`Recovered ${report.recovered.length} interrupted operation(s) cleanly.`, 'info');
+    }
+    if (report.needsUserAction.length > 0) {
+      showToast(`${report.needsUserAction.length} prior operation(s) need attention — check Activity History.`, 'info');
+    }
+    return report;
   },
   onOpenPreviewById: (resId) => {
     const r = resources.find((item) => item.id === resId);
@@ -627,89 +835,100 @@ const mimiCtrl = createMimiController({
   onToast: showToast,
 });
 
-// Delete Execution (only invoked after explicit user confirmation)
-async function executeDeleteResources(ids) {
-  const idSet = new Set(ids);
-  const targets = resources.filter((r) => idSet.has(r.id));
-  resources = resources.filter((r) => !idSet.has(r.id));
-  for (const id of idSet) {
+// Delete Execution through Universal Controller + Atomic Confirmation Transaction
+async function executeDeleteResources(ids, { opId = null, conversationId = '' } = {}) {
+  if (!currentUser) throw new Error('Sign in with Google required to delete resources.');
+  const cleanIds = [...new Set((ids || []).map((id) => String(id || '').trim()).filter(Boolean))];
+  if (cleanIds.length === 0) throw new Error('No resource IDs provided for deletion.');
+
+  let effectiveOpId = opId;
+  if (!effectiveOpId) {
+    const vault = await fetchAuthoritativeVault(currentUser.uid);
+    const stateHash = await computeCanonicalStateHash('delete_resource', cleanIds, [], vault.resources || [], vault.folders || []);
+    effectiveOpId = generateSecureOperationId();
+    const now = Date.now();
+    await saveConfirmationRecord(currentUser.uid, {
+      opId: effectiveOpId,
+      actionType: 'delete_resource',
+      affectedResourceIds: cleanIds,
+      targetFolderIds: [],
+      stateHash,
+      createdAt: now,
+      expiresAt: now + 5 * 60 * 1000,
+    });
+  }
+
+  const result = await executeManagedOperation({
+    ...getManagedControllerDeps(),
+    conversationId,
+    operationType: 'delete_resource',
+    opId: effectiveOpId,
+    params: { resourceIds: cleanIds },
+    requireConfirmation: true,
+    consumeConfirmation: consumeConfirmationTransaction,
+    throwOnError: true,
+  });
+
+  for (const id of cleanIds) {
     selectedResourceIds.delete(id);
     extractedCache.delete(id);
   }
-  let skippedDriveDeletes = 0;
-  if (currentUser) {
-    for (const t of targets) {
-      const provider = inferStorageProvider(t);
-      if (provider === 'google_drive' && t.driveFileId) {
-        if (hasValidDriveToken()) {
-          await deleteDriveItem(t.driveFileId).catch((err) => {
-            console.warn('Google Drive delete warning:', err);
-          });
-        } else {
-          skippedDriveDeletes++;
-        }
-      } else if (provider === 'firebase_storage' && t.storagePath) {
-        await deleteStorageFile(t.storagePath).catch((err) => {
-          console.warn('Legacy Firebase Storage delete warning:', err);
-        });
-      }
-      await deleteResourceRecord(currentUser.uid, t.id);
-    }
-    await flushVaultSyncNow({ deleteResourceIds: Array.from(idSet), deleteRequestedAt: Date.now() });
-  }
-  if (skippedDriveDeletes > 0) {
+  await refreshFromAuthoritativeVault();
+  if (result.skippedDriveDeletes > 0) {
     showToast(
-      `Removed metadata from Diary75. ${skippedDriveDeletes} file(s) remain in Google Drive because Drive is disconnected.`,
+      `Removed metadata from Diary75. ${result.skippedDriveDeletes} file(s) remain in Google Drive because Drive is disconnected.`,
       'info'
     );
   }
   renderAll();
+  return result;
 }
 
-async function executeDeleteFolder(folderId) {
+async function executeDeleteFolder(folderId, { opId = null, conversationId = '' } = {}) {
+  if (!currentUser) throw new Error('Sign in with Google required to delete folders.');
   if (folderId === 'folder_general') {
     showToast('The General root folder cannot be deleted.', 'error');
-    return;
+    return { ok: false, error: 'The General root folder cannot be deleted.' };
   }
-  const subtreeIds = getDescendantFolderIds(folders, folderId);
-  const folderObj = folders.find((f) => f.id === folderId);
-  // Move resources inside deleted folders safely to General instead of destroying user files!
-  const generalFolder = folders.find((f) => f.id === 'folder_general') || folders[0];
-  let generalDriveFolderId = '';
-  if (hasValidDriveToken()) {
-    generalDriveFolderId = await ensureDriveFolderReady(generalFolder).catch(() => '');
-  }
-  const movedResources = [];
-  for (const r of resources) {
-    if (subtreeIds.has(r.folderId)) {
-      if (r.driveFileId && generalDriveFolderId && hasValidDriveToken()) {
-        await moveDriveItem(r.driveFileId, generalDriveFolderId, r.driveFolderId || '').catch(() => {});
-        r.driveFolderId = generalDriveFolderId;
-      }
-      r.folderId = generalFolder.id;
-      r.folderName = generalFolder.name;
-      r.updatedAt = Date.now();
-      movedResources.push(r);
-      if (currentUser) await upsertResourceRecord(currentUser.uid, r);
-    }
-  }
-  if (folderObj?.driveFolderId && hasValidDriveToken()) {
-    await deleteDriveItem(folderObj.driveFolderId).catch((err) => {
-      console.warn('Drive folder delete warning:', err);
+
+  let effectiveOpId = opId;
+  if (!effectiveOpId) {
+    const vault = await fetchAuthoritativeVault(currentUser.uid);
+    const subtree = getDescendantFolderIds(vault.folders || [], folderId);
+    const affectedResIds = (vault.resources || []).filter((r) => subtree.has(r.folderId)).map((r) => r.id);
+    const stateHash = await computeCanonicalStateHash('delete_folder', affectedResIds, [folderId], vault.resources || [], vault.folders || []);
+    effectiveOpId = generateSecureOperationId();
+    const now = Date.now();
+    await saveConfirmationRecord(currentUser.uid, {
+      opId: effectiveOpId,
+      actionType: 'delete_folder',
+      affectedResourceIds: affectedResIds,
+      targetFolderIds: [folderId],
+      stateHash,
+      createdAt: now,
+      expiresAt: now + 5 * 60 * 1000,
     });
   }
-  folders = folders.filter((f) => !subtreeIds.has(f.id));
-  if (subtreeIds.has(activeFolderId)) {
+
+  const result = await executeManagedOperation({
+    ...getManagedControllerDeps(),
+    conversationId,
+    operationType: 'delete_folder',
+    opId: effectiveOpId,
+    params: { folderId },
+    requireConfirmation: true,
+    consumeConfirmation: consumeConfirmationTransaction,
+    throwOnError: true,
+  });
+
+  await refreshFromAuthoritativeVault();
+  if (!folders.find((f) => f.id === activeFolderId)) {
     activeFolderId = null;
     activeViewMode = 'all';
   }
-  await flushVaultSyncNow({
-    upsertResources: movedResources,
-    deleteFolderIds: Array.from(subtreeIds),
-    deleteRequestedAt: Date.now(),
-  });
   renderAll();
   showToast('Folder removed; contained resources were safely moved to General.', 'info');
+  return result;
 }
 
 function renderDriveUi(driveDiag = getDriveDiagnostics()) {
@@ -1154,11 +1373,22 @@ function renderResourceTable() {
     btn.addEventListener('click', async () => {
       const r = resources.find((item) => item.id === btn.dataset.favRes);
       if (!r) return;
-      r.isFavorite = !r.isFavorite;
-      r.updatedAt = Date.now();
-      if (currentUser) await upsertResourceRecord(currentUser.uid, r);
-      scheduleVaultSync({ upsertResources: [r] });
-      renderAll();
+      try {
+        const res = await executeManagedOperation({
+          ...getManagedControllerDeps(),
+          operationType: 'toggle_favorite',
+          params: { resourceId: r.id, isFavorite: !r.isFavorite },
+          throwOnError: false,
+        });
+        if (!res.ok) {
+          showToast(res.error || 'Could not update favorite.', 'error');
+          return;
+        }
+        await refreshFromAuthoritativeVault();
+        renderAll();
+      } catch (err) {
+        showToast(err?.message || 'Could not update favorite.', 'error');
+      }
     });
   });
 
@@ -1929,35 +2159,39 @@ window.addEventListener('DOMContentLoaded', async () => {
     renderResourceTable();
   });
 
-  // Bulk Actions
+  // Bulk Actions (routed through Universal Execution Controller)
   document.getElementById('bulk-move-btn')?.addEventListener('click', async () => {
     const targetId = document.getElementById('bulk-move-folder')?.value;
     const targetFolder = folders.find((f) => f.id === targetId);
-    if (!targetFolder) return;
-    let targetDriveFolderId = '';
-    if (hasValidDriveToken()) {
-      targetDriveFolderId = await ensureDriveFolderReady(targetFolder).catch(() => '');
-    }
-    const movedList = [];
-    for (const r of resources) {
-      if (selectedResourceIds.has(r.id)) {
-        if (r.driveFileId && targetDriveFolderId && hasValidDriveToken()) {
-          await moveDriveItem(r.driveFileId, targetDriveFolderId, r.driveFolderId || '').catch((err) => {
-            console.warn('Bulk Drive move notice:', err);
-          });
-          r.driveFolderId = targetDriveFolderId;
-        }
-        r.folderId = targetFolder.id;
-        r.folderName = targetFolder.name;
-        r.updatedAt = Date.now();
-        movedList.push(r);
-        if (currentUser) await upsertResourceRecord(currentUser.uid, r);
+    if (!targetFolder || selectedResourceIds.size === 0) return;
+    try {
+      const plan = buildOrganizationPlan({
+        existingResources: resources,
+        existingFolders: folders,
+        foldersToCreate: [],
+        moves: Array.from(selectedResourceIds).map((id) => ({
+          resourceId: id,
+          targetFolderIdOrName: targetFolder.id,
+        })),
+        planSummary: `Bulk move ${selectedResourceIds.size} resource(s) to "${targetFolder.name}"`,
+      });
+      const res = await executeManagedOperation({
+        ...getManagedControllerDeps(),
+        operationType: 'organize_resources',
+        plan,
+        throwOnError: false,
+      });
+      selectedResourceIds.clear();
+      await refreshFromAuthoritativeVault();
+      renderAll();
+      if (res.ok) {
+        showToast(`Moved selected files to "${targetFolder.name}".`, 'success');
+      } else {
+        showToast(res.error || 'Bulk move had verification issues.', 'error');
       }
+    } catch (err) {
+      showToast(err?.message || 'Bulk move failed.', 'error');
     }
-    selectedResourceIds.clear();
-    await flushVaultSyncNow({ upsertResources: movedList });
-    renderAll();
-    showToast(`Moved selected files to "${targetFolder.name}".`, 'success');
   });
 
   document.getElementById('bulk-delete-btn')?.addEventListener('click', async () => {

@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict';
 import {
   generateActivityId,
+  generateSecureOperationId,
+  OPERATION_STATES,
+  DuplicateOperationError,
+  computeCanonicalStateHash,
+  validateStateTransition,
+  runOperationReservationTransaction,
+  runConfirmationConsumptionTransaction,
+  mergeJournalStepUpdate,
   buildOrganizationPlan,
   verifyOrganizationResults,
+  executeManagedOperation,
   executeSafeOrganization,
   revertOrganizationActivity,
+  recoverInterruptedOperations,
   verifyLibraryIntegrity,
   resolveTargetFolder,
 } from '../public/js/mimi-organization.js';
@@ -14,8 +24,9 @@ import {
   mergeVaultPayload,
   mergeVaultSummary,
   runVaultDeltaTransaction,
+  advanceMonotonicTimestamp,
 } from '../public/js/vault-sync.js';
-import { ensureFolderIntegrity, findFolderByNameOrId } from '../public/js/folder-tree.js';
+import { ensureFolderIntegrity, findFolderByNameOrId, getDescendantFolderIds } from '../public/js/folder-tree.js';
 import {
   normalizeTokens,
   expandSynonyms,
@@ -700,6 +711,1050 @@ try {
   recordTest(22, 'Extraction caching and on-demand retrieval work seamlessly', true, 'Cached extracted text successfully retrieved');
 } catch (e) {
   recordTest(22, 'Extraction caching and on-demand retrieval work seamlessly', false, e.message);
+}
+
+// ========================================================================
+// PHASE 2.1 CRITICAL RELIABILITY & REGRESSION TEST SUITE (TESTS 23 - 40)
+// ========================================================================
+function createPhase21Harness(initialPayloadOverride = null) {
+  const payload = initialPayloadOverride
+    ? structuredClone(initialPayloadOverride)
+    : structuredClone(initialAndroidPayload);
+  let vaultDoc = {
+    userId: uid,
+    lastUpdatedEpochMs: payload.exportedAt || Date.now(),
+    serverTime: new Date().toISOString(),
+    summary: { resources: payload.resources.length, folders: payload.folders.length },
+    payloadJson: JSON.stringify(payload),
+  };
+
+  const activityMap = new Map();
+  const confirmationMap = new Map();
+  const resourceSubMap = new Map(payload.resources.map((r) => [r.id, structuredClone(r)]));
+  const searchIndexMap = new Map();
+  const driveState = new Map(); // driveId -> { id, name, parents: [], trashed: false }
+
+  for (const f of payload.folders) {
+    if (f.driveFolderId) {
+      driveState.set(f.driveFolderId, { id: f.driveFolderId, name: f.name, parents: ['drive_root_diary75'], trashed: false });
+    }
+  }
+  for (const r of payload.resources) {
+    if (r.driveFileId) {
+      driveState.set(r.driveFileId, {
+        id: r.driveFileId,
+        name: r.title,
+        parents: [r.driveFolderId || 'drive_root_diary75'],
+        trashed: false,
+      });
+    }
+  }
+
+  let commitCalls = 0;
+  let driveMoveCalls = 0;
+
+  const getAuthoritativeVault = async () => {
+    const parsed = parseVaultPayloadJson(vaultDoc.payloadJson);
+    return {
+      exists: true,
+      resources: parsed.resources || [],
+      folders: parsed.folders || [],
+      driveRootFolderId: parsed.driveRootFolderId || 'drive_root_diary75',
+      rawPayload: parsed,
+      summary: vaultDoc.summary || {},
+      lastUpdatedEpochMs: vaultDoc.lastUpdatedEpochMs,
+    };
+  };
+
+  const commitVaultDelta = async (u, ops) => {
+    commitCalls++;
+    return await runVaultDeltaTransaction({
+      uid: u,
+      getSnapshot: async () => ({ exists: Boolean(vaultDoc), data: structuredClone(vaultDoc) }),
+      writeSnapshot: async (doc) => {
+        vaultDoc = structuredClone(doc);
+      },
+      deltaOps: ops,
+      nowMs: Date.now(),
+    });
+  };
+
+  const saveActivityRecord = async (u, act) => {
+    const id = act.operationId || act.activityId;
+    activityMap.set(id, structuredClone({ ...act, activityId: id, operationId: id, ownerUid: u }));
+    return activityMap.get(id);
+  };
+
+  const getActivityRecord = async (u, id) => (activityMap.has(id) ? structuredClone(activityMap.get(id)) : null);
+
+  const listActivityHistory = async (u, { maxItems = 30 } = {}) =>
+    Array.from(activityMap.values())
+      .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+      .slice(0, maxItems)
+      .map((a) => structuredClone(a));
+
+  const reserveOperation = async ({ uid: u, operationId, record, payloadHash, requestHash = '', allowRecoveryRetry = false, allowRetryFailed = false }) => {
+    return await runOperationReservationTransaction({
+      uid: u,
+      operationId,
+      record,
+      payloadHash,
+      requestHash,
+      allowRecoveryRetry,
+      allowRetryFailed,
+      getSnapshot: async () => ({
+        exists: activityMap.has(operationId),
+        data: activityMap.has(operationId) ? structuredClone(activityMap.get(operationId)) : {},
+      }),
+      writeSnapshot: async (docToWrite) => {
+        activityMap.set(operationId, structuredClone({ ...docToWrite, ownerUid: u }));
+      },
+    });
+  };
+
+  const updateJournal = async (u, operationId, stepPatch, topLevelPatch = {}) => {
+    const existing = activityMap.get(operationId) || { activityId: operationId, operationId, ownerUid: u };
+    const merged = mergeJournalStepUpdate(existing, stepPatch, topLevelPatch);
+    activityMap.set(operationId, structuredClone(merged));
+    return merged;
+  };
+
+  const saveConfirmationRecord = async (u, conf) => {
+    confirmationMap.set(conf.opId, structuredClone({ ...conf, userId: u, status: 'PENDING' }));
+    return confirmationMap.get(conf.opId);
+  };
+
+  const consumeConfirmation = async (u, opId, expectedAction, expectedResourceIds, expectedFolderIds, expectedStateHash) => {
+    return await runConfirmationConsumptionTransaction({
+      uid: u,
+      opId,
+      expectedAction,
+      expectedResourceIds,
+      expectedFolderIds,
+      expectedStateHash,
+      getSnapshot: async () => ({
+        exists: confirmationMap.has(opId),
+        data: confirmationMap.has(opId) ? structuredClone(confirmationMap.get(opId)) : {},
+      }),
+      writeSnapshot: async (updated) => {
+        confirmationMap.set(opId, structuredClone(updated));
+      },
+    });
+  };
+
+  const ensureDriveFolder = async (folderObj) => {
+    if (folderObj.driveFolderId && driveState.has(folderObj.driveFolderId)) {
+      return folderObj.driveFolderId;
+    }
+    const newDriveId = `drv_fld_${folderObj.id}`;
+    driveState.set(newDriveId, { id: newDriveId, name: folderObj.name, parents: ['drive_root_diary75'], trashed: false });
+    folderObj.driveFolderId = newDriveId;
+    return newDriveId;
+  };
+
+  const moveDriveFile = async (driveFileId, targetFolderId, previousFolderId, context = {}) => {
+    driveMoveCalls++;
+    const pool = Array.isArray(context.allFolders) ? context.allFolders : [];
+    const targetFolder = pool.find((f) => f.id === targetFolderId);
+    if (!targetFolder) throw new Error(`Target folder "${targetFolderId}" missing in allFolders pool.`);
+    const targetDriveFolderId = targetFolder.driveFolderId || (await ensureDriveFolder(targetFolder));
+    const item = driveState.get(driveFileId);
+    if (item) {
+      item.parents = [targetDriveFolderId];
+    } else {
+      driveState.set(driveFileId, { id: driveFileId, parents: [targetDriveFolderId], trashed: false });
+    }
+    return { moved: true, driveFileId, targetDriveFolderId, parents: [targetDriveFolderId] };
+  };
+
+  const deleteDriveItem = async (driveId) => {
+    const item = driveState.get(driveId);
+    if (item) item.trashed = true;
+  };
+
+  const verifyDriveItem = async (driveId) => (driveState.has(driveId) ? structuredClone(driveState.get(driveId)) : null);
+
+  const upsertResourceRecord = async (u, r) => resourceSubMap.set(r.id, structuredClone(r));
+  const deleteResourceRecord = async (u, id) => resourceSubMap.delete(id);
+  const fetchResourceRecord = async (u, id) => (resourceSubMap.has(id) ? structuredClone(resourceSubMap.get(id)) : null);
+
+  const upsertSearchIndexRecord = async (u, r, text) =>
+    searchIndexMap.set(r.id, { resourceId: r.id, folderId: r.folderId, title: r.title, textSummary: text });
+  const deleteSearchIndexRecord = async (u, id) => searchIndexMap.delete(id);
+  const fetchSearchIndexRecord = async (u, id) => (searchIndexMap.has(id) ? structuredClone(searchIndexMap.get(id)) : null);
+
+  return {
+    deps: {
+      uid,
+      getAuthoritativeVault,
+      commitVaultDelta,
+      saveActivityRecord,
+      getActivityRecord,
+      reserveOperation,
+      updateJournal,
+      upsertResourceRecord,
+      deleteResourceRecord,
+      fetchResourceRecord,
+      upsertSearchIndexRecord,
+      deleteSearchIndexRecord,
+      fetchSearchIndexRecord,
+      ensureDriveFolder,
+      moveDriveFile,
+      deleteDriveItem,
+      verifyDriveItem,
+      consumeConfirmation,
+      driveTokenValid: true,
+    },
+    listActivityHistory,
+    saveConfirmationRecord,
+    getDriveItem: verifyDriveItem,
+    getActivityMap: () => activityMap,
+    getConfirmationMap: () => confirmationMap,
+    getCounters: () => ({ commitCalls, driveMoveCalls }),
+    tamperVaultDoc: (mutator) => {
+      vaultDoc = mutator(structuredClone(vaultDoc));
+    },
+  };
+}
+
+// TEST 23: chunkExtractedText edge cases (empty, short, overlap >= chunkSize, large text, no OOM/loop)
+try {
+  assert.deepEqual(chunkExtractedText(''), []);
+  assert.deepEqual(chunkExtractedText('   \n\t  '), []);
+  const shortChunks = chunkExtractedText('Short note', 100, 20);
+  assert.equal(shortChunks.length, 1);
+  assert.equal(shortChunks[0].text, 'Short note');
+
+  const weirdOverlap = chunkExtractedText('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 5, 10);
+  assert.equal(weirdOverlap.length, 22);
+
+  const largeDoc = Array.from({ length: 1200 }, (_, i) => `Paragraph ${i}: study material text.\n`).join('');
+  const largeChunks = chunkExtractedText(largeDoc, 800, 120);
+  assert.ok(largeChunks.length > 20 && largeChunks.length < 200);
+  recordTest(23, 'chunkExtractedText handles empty, short, overlap>=chunkSize, and large documents safely', true, `${largeChunks.length} large chunks created without hang/OOM`);
+} catch (e) {
+  recordTest(23, 'chunkExtractedText handles empty, short, overlap>=chunkSize, and large documents safely', false, e.message);
+}
+
+// TEST 24: Every modifying operation routes cleanly through executeManagedOperation
+try {
+  const h = createPhase21Harness();
+
+  // create_folder
+  const cf = await executeManagedOperation({
+    ...h.deps,
+    operationType: 'create_folder',
+    params: { name: 'Linear Algebra', folderId: 'folder_linalg' },
+  });
+  assert.equal(cf.ok, true);
+  assert.equal(cf.lifecycleState, OPERATION_STATES.COMPLETED);
+  assert.equal(cf.verificationResults.verified, true);
+
+  // move_resource
+  const mv = await executeManagedOperation({
+    ...h.deps,
+    operationType: 'move_resource',
+    params: { resourceId: 'res_pdf_1', targetFolderIdOrName: 'folder_linalg' },
+  });
+  assert.equal(mv.ok, true);
+  assert.equal(mv.activity.firestoreStatus, 'completed');
+  assert.equal(mv.activity.driveStatus, 'completed');
+
+  // create_note & save_study_summary
+  const cn = await executeManagedOperation({
+    ...h.deps,
+    operationType: 'create_note',
+    params: { title: 'Eigenvalues Note', content: 'Av = lambda v', folderId: 'folder_linalg' },
+  });
+  assert.equal(cn.ok, true);
+  const ss = await executeManagedOperation({
+    ...h.deps,
+    operationType: 'save_study_summary',
+    params: { title: 'Week 1 Summary', summaryContent: 'Key equations', folderId: 'folder_linalg' },
+  });
+  assert.equal(ss.ok, true);
+
+  // add_tags & toggle_favorite
+  const tg = await executeManagedOperation({
+    ...h.deps,
+    operationType: 'add_tags',
+    params: { resourceId: 'res_pdf_1', tags: ['exam', 'important'] },
+  });
+  assert.equal(tg.ok, true);
+  const fv = await executeManagedOperation({
+    ...h.deps,
+    operationType: 'toggle_favorite',
+    params: { resourceId: 'res_pdf_1', isFavorite: true },
+  });
+  assert.equal(fv.ok, true);
+
+  // organize_resources
+  const org = await executeManagedOperation({
+    ...h.deps,
+    operationType: 'organize_resources',
+    params: { foldersToCreate: [], moves: [{ resourceId: 'res_pdf_2', targetFolderIdOrName: 'folder_linalg' }] },
+  });
+  assert.equal(org.ok, true);
+
+  // undo_organization
+  const un = await executeManagedOperation({
+    ...h.deps,
+    operationType: 'undo_organization',
+    params: { activityId: org.activityId },
+  });
+  assert.equal(un.ok, true);
+  assert.equal(un.revertedCount, 1);
+
+  // delete_resource (with confirmation)
+  const vBeforeDel = await h.deps.getAuthoritativeVault();
+  const delOpId = generateSecureOperationId();
+  const delHash = await computeCanonicalStateHash('delete_resource', ['res_pdf_3'], [], vBeforeDel.resources, vBeforeDel.folders);
+  await h.saveConfirmationRecord(uid, {
+    opId: delOpId,
+    actionType: 'delete_resource',
+    affectedResourceIds: ['res_pdf_3'],
+    targetFolderIds: [],
+    stateHash: delHash,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 60000,
+  });
+  const delRes = await executeManagedOperation({
+    ...h.deps,
+    operationType: 'delete_resource',
+    opId: delOpId,
+    params: { resourceId: 'res_pdf_3' },
+    requireConfirmation: true,
+  });
+  assert.equal(delRes.ok, true);
+
+  // delete_folder (with confirmation; res_pdf_1 & note/summary safely evacuated to General)
+  const vBeforeFldDel = await h.deps.getAuthoritativeVault();
+  const fldDelOpId = generateSecureOperationId();
+  const containedIds = vBeforeFldDel.resources.filter((r) => r.folderId === 'folder_linalg').map((r) => r.id);
+  const fldDelHash = await computeCanonicalStateHash('delete_folder', containedIds, ['folder_linalg'], vBeforeFldDel.resources, vBeforeFldDel.folders);
+  await h.saveConfirmationRecord(uid, {
+    opId: fldDelOpId,
+    actionType: 'delete_folder',
+    affectedResourceIds: containedIds,
+    targetFolderIds: ['folder_linalg'],
+    stateHash: fldDelHash,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 60000,
+  });
+  const fldDel = await executeManagedOperation({
+    ...h.deps,
+    operationType: 'delete_folder',
+    opId: fldDelOpId,
+    params: { folderId: 'folder_linalg' },
+    requireConfirmation: true,
+  });
+  assert.equal(fldDel.ok, true);
+
+  recordTest(24, 'All 10 modifying operations route through executeManagedOperation with journal & verification', true, 'All 10 operations completed and verified');
+} catch (e) {
+  recordTest(24, 'All 10 modifying operations route through executeManagedOperation with journal & verification', false, e.message);
+}
+
+// TEST 25: Idempotent duplicate submission with same opId does not execute twice
+try {
+  const h = createPhase21Harness();
+  const opId = generateSecureOperationId();
+  const first = await executeManagedOperation({
+    ...h.deps,
+    opId,
+    operationType: 'add_tags',
+    params: { resourceId: 'res_pdf_1', tags: ['idempotent-tag'] },
+  });
+  const countAfterFirst = h.getCounters().commitCalls;
+  const second = await executeManagedOperation({
+    ...h.deps,
+    opId,
+    operationType: 'add_tags',
+    params: { resourceId: 'res_pdf_1', tags: ['idempotent-tag'] },
+  });
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+  assert.equal(second.alreadyCompleted, true);
+  assert.equal(second.idempotentDuplicate, true);
+  assert.equal(h.getCounters().commitCalls, countAfterFirst, 'Duplicate opId must not commit a second time');
+
+  // Reusing the same opId for a DIFFERENT resource/payload must fail with PAYLOAD_HASH_MISMATCH
+  await assert.rejects(
+    () =>
+      executeManagedOperation({
+        ...h.deps,
+        opId,
+        operationType: 'add_tags',
+        params: { resourceId: 'res_pdf_2', tags: ['idempotent-tag'] },
+        throwOnError: true,
+      }),
+    (err) => err instanceof DuplicateOperationError && err.reason === 'PAYLOAD_HASH_MISMATCH'
+  );
+  recordTest(25, 'Idempotent duplicate request with same logical opId does not execute twice', true, 'Returned alreadyCompleted:true and blocked mismatched opId reuse');
+} catch (e) {
+  recordTest(25, 'Idempotent duplicate request with same logical opId does not execute twice', false, e.message);
+}
+
+// TEST 26: Concurrent submission conflict blocks duplicate in-flight execution atomically
+try {
+  const h = createPhase21Harness();
+  const opId = generateSecureOperationId();
+  let releaseGate;
+  const gatePromise = new Promise((res) => {
+    releaseGate = res;
+  });
+  const slowCommit = async (u, ops) => {
+    await gatePromise;
+    return await h.deps.commitVaultDelta(u, ops);
+  };
+
+  const p1 = executeManagedOperation({
+    ...h.deps,
+    commitVaultDelta: slowCommit,
+    opId,
+    operationType: 'toggle_favorite',
+    params: { resourceId: 'res_pdf_1', isFavorite: true },
+  });
+
+  // Yield a tick so p1 reaches slowCommit while holding EXECUTING reservation
+  await new Promise((r) => setTimeout(r, 15));
+
+  await assert.rejects(
+    async () =>
+      await executeManagedOperation({
+        ...h.deps,
+        opId,
+        operationType: 'toggle_favorite',
+        params: { resourceId: 'res_pdf_1', isFavorite: true },
+        throwOnError: true,
+      }),
+    (err) => err instanceof DuplicateOperationError && err.reason === 'IN_PROGRESS'
+  );
+
+  releaseGate();
+  const r1 = await p1;
+  assert.equal(r1.ok, true);
+  recordTest(26, 'Concurrent submission conflict rejected atomically during EXECUTING state', true, 'DuplicateOperationError(IN_PROGRESS) raised');
+} catch (e) {
+  recordTest(26, 'Concurrent submission conflict rejected atomically during EXECUTING state', false, e.message);
+}
+
+// TEST 27: Expired confirmation blocked atomically and marked EXPIRED
+try {
+  const h = createPhase21Harness();
+  const v = await h.deps.getAuthoritativeVault();
+  const opId = generateSecureOperationId();
+  const stateHash = await computeCanonicalStateHash('delete_resource', ['res_pdf_1'], [], v.resources, v.folders);
+  await h.saveConfirmationRecord(uid, {
+    opId,
+    actionType: 'delete_resource',
+    affectedResourceIds: ['res_pdf_1'],
+    targetFolderIds: [],
+    stateHash,
+    createdAt: Date.now() - 120000,
+    expiresAt: Date.now() - 1000,
+  });
+
+  await assert.rejects(
+    () =>
+      executeManagedOperation({
+        ...h.deps,
+        opId,
+        operationType: 'delete_resource',
+        params: { resourceId: 'res_pdf_1' },
+        requireConfirmation: true,
+        throwOnError: true,
+      }),
+    /expired/i
+  );
+  assert.equal(h.getConfirmationMap().get(opId).status, 'EXPIRED');
+  assert.equal(h.getCounters().commitCalls, 0);
+  recordTest(27, 'Expired confirmation rejected atomically and transitioned to EXPIRED', true, 'Blocked before mutation');
+} catch (e) {
+  recordTest(27, 'Expired confirmation rejected atomically and transitioned to EXPIRED', false, e.message);
+}
+
+// TEST 28: Confirmation replay attempt rejected atomically (one-time CONSUMED)
+try {
+  const h = createPhase21Harness();
+  const v = await h.deps.getAuthoritativeVault();
+  const opId = generateSecureOperationId();
+  const stateHash = await computeCanonicalStateHash('delete_resource', ['res_pdf_1'], [], v.resources, v.folders);
+  await h.saveConfirmationRecord(uid, {
+    opId,
+    actionType: 'delete_resource',
+    affectedResourceIds: ['res_pdf_1'],
+    targetFolderIds: [],
+    stateHash,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 60000,
+  });
+
+  const first = await executeManagedOperation({
+    ...h.deps,
+    opId,
+    operationType: 'delete_resource',
+    params: { resourceId: 'res_pdf_1' },
+    requireConfirmation: true,
+  });
+  assert.equal(first.ok, true);
+  assert.equal(h.getConfirmationMap().get(opId).status, 'CONSUMED');
+
+  // Direct replay attempt on consumeConfirmation must fail
+  await assert.rejects(
+    () => h.deps.consumeConfirmation(uid, opId, 'delete_resource', ['res_pdf_1'], [], stateHash),
+    /no longer pending.*CONSUMED/i
+  );
+  recordTest(28, 'Confirmation replay attempt blocked atomically', true, 'One-time CONSUMED guard verified');
+} catch (e) {
+  recordTest(28, 'Confirmation replay attempt blocked atomically', false, e.message);
+}
+
+// TEST 29: Resource modified between confirmation and execution -> state hash mismatch blocks execution
+try {
+  const h = createPhase21Harness();
+  const v = await h.deps.getAuthoritativeVault();
+  const opId = generateSecureOperationId();
+  const staleHash = await computeCanonicalStateHash('delete_resource', ['res_pdf_1'], [], v.resources, v.folders);
+  await h.saveConfirmationRecord(uid, {
+    opId,
+    actionType: 'delete_resource',
+    affectedResourceIds: ['res_pdf_1'],
+    targetFolderIds: [],
+    stateHash: staleHash,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 60000,
+  });
+
+  // Mutate resource out-of-band before execution
+  h.tamperVaultDoc((doc) => {
+    const p = JSON.parse(doc.payloadJson);
+    p.resources[0].title = 'Renamed_Out_Of_Band.pdf';
+    p.resources[0].updatedAt = Date.now() + 500;
+    doc.payloadJson = JSON.stringify(p);
+    return doc;
+  });
+
+  await assert.rejects(
+    () =>
+      executeManagedOperation({
+        ...h.deps,
+        opId,
+        operationType: 'delete_resource',
+        params: { resourceId: 'res_pdf_1' },
+        requireConfirmation: true,
+        throwOnError: true,
+      }),
+    /state has changed/i
+  );
+  assert.equal(h.getCounters().commitCalls, 0);
+  recordTest(29, 'Resource modified after confirmation rejected via canonical stateHash check', true, 'Stale confirmation blocked');
+} catch (e) {
+  recordTest(29, 'Resource modified after confirmation rejected via canonical stateHash check', false, e.message);
+}
+
+// TEST 30: Confirmation issued for resource A rejected when used for resource B or wrong action
+try {
+  const h = createPhase21Harness();
+  const v = await h.deps.getAuthoritativeVault();
+  const opId = generateSecureOperationId();
+  const hashA = await computeCanonicalStateHash('delete_resource', ['res_pdf_1'], [], v.resources, v.folders);
+  await h.saveConfirmationRecord(uid, {
+    opId,
+    actionType: 'delete_resource',
+    affectedResourceIds: ['res_pdf_1'],
+    targetFolderIds: [],
+    stateHash: hashA,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 60000,
+  });
+
+  await assert.rejects(
+    () =>
+      executeManagedOperation({
+        ...h.deps,
+        opId,
+        operationType: 'delete_resource',
+        params: { resourceId: 'res_pdf_2' },
+        requireConfirmation: true,
+        throwOnError: true,
+      }),
+    /resource IDs mismatch|PAYLOAD_HASH_MISMATCH/i
+  );
+
+  await assert.rejects(
+    () => h.deps.consumeConfirmation(uid, opId, 'delete_folder', ['res_pdf_1'], [], hashA),
+    /action mismatch/i
+  );
+  recordTest(30, 'Confirmation bound strictly to exact resource IDs and action type', true, 'Cross-resource and cross-action substitution blocked');
+} catch (e) {
+  recordTest(30, 'Confirmation bound strictly to exact resource IDs and action type', false, e.message);
+}
+
+// TEST 31: Drive move succeeds, Firestore update fails -> RECOVERY_REQUIRED with journal tracking both
+try {
+  const h = createPhase21Harness({
+    ...initialAndroidPayload,
+    folders: [
+      ...initialAndroidPayload.folders,
+      { id: 'folder_target', name: 'Target', parentId: null, driveFolderId: 'drv_fld_target', createdAt: 1000, updatedAt: 1000 },
+    ],
+  });
+  const opId = generateSecureOperationId();
+  const failingCommit = async () => {
+    throw new Error('Simulated Firestore write timeout');
+  };
+
+  const res = await executeManagedOperation({
+    ...h.deps,
+    commitVaultDelta: failingCommit,
+    opId,
+    operationType: 'move_resource',
+    params: { resourceId: 'res_pdf_1', targetFolderIdOrName: 'folder_target' },
+    throwOnError: false,
+  });
+
+  assert.equal(res.ok, false);
+  assert.equal(res.lifecycleState, OPERATION_STATES.RECOVERY_REQUIRED);
+  assert.equal(res.recoveryRequired, true);
+  assert.equal(res.activity.driveStatus, 'completed');
+  assert.equal(res.activity.firestoreStatus, 'failed');
+  const drvStep = res.activity.executedSteps.find((s) => s.service === 'google_drive');
+  const fsStep = res.activity.executedSteps.find((s) => s.service === 'firestore');
+  assert.equal(drvStep.status, 'completed');
+  assert.equal(fsStep.status, 'failed');
+  recordTest(31, 'Drive succeeds + Firestore fails recorded as RECOVERY_REQUIRED with separated service status', true, 'driveStatus=completed, firestoreStatus=failed');
+} catch (e) {
+  recordTest(31, 'Drive succeeds + Firestore fails recorded as RECOVERY_REQUIRED with separated service status', false, e.message);
+}
+
+// TEST 32: Drive failure / Drive parent mismatch blocks false verification
+try {
+  const h = createPhase21Harness({
+    ...initialAndroidPayload,
+    folders: [
+      ...initialAndroidPayload.folders,
+      { id: 'folder_target', name: 'Target', parentId: null, driveFolderId: 'drv_fld_target', createdAt: 1000, updatedAt: 1000 },
+    ],
+  });
+  const liedMoveDrive = async () => ({ moved: true, targetDriveFolderId: 'drv_fld_target' }); // did NOT actually move driveState
+  const opId = generateSecureOperationId();
+
+  const res = await executeManagedOperation({
+    ...h.deps,
+    moveDriveFile: liedMoveDrive,
+    opId,
+    operationType: 'move_resource',
+    params: { resourceId: 'res_pdf_1', targetFolderIdOrName: 'folder_target' },
+    throwOnError: false,
+  });
+
+  assert.equal(res.ok, false);
+  assert.ok(/parent check failed/i.test(res.error));
+  assert.notEqual(res.lifecycleState, OPERATION_STATES.COMPLETED);
+  const vAfter = await h.deps.getAuthoritativeVault();
+  assert.equal(vAfter.resources.find((r) => r.id === 'res_pdf_1').folderId, 'folder_general', 'Firestore move must not run after Drive parent verification failed');
+  recordTest(32, 'Drive parent verification failure aborts before Firestore write and never returns false success', true, 'Rejected silently unmoved Drive file');
+} catch (e) {
+  recordTest(32, 'Drive parent verification failure aborts before Firestore write and never returns false success', false, e.message);
+}
+
+// TEST 33: Browser refresh recovery reconciles landed writes cleanly & flags disconnected Drive safely
+try {
+  const h1 = createPhase21Harness({
+    ...initialAndroidPayload,
+    folders: [
+      ...initialAndroidPayload.folders,
+      { id: 'folder_target', name: 'Target', parentId: null, driveFolderId: 'drv_fld_target', createdAt: 1000, updatedAt: 1000 },
+    ],
+  });
+  // Case A: Crash right after Firestore + Drive writes already landed in cloud
+  const opA = generateSecureOperationId();
+  await h1.deps.moveDriveFile('drive_file_bio_101', 'folder_target', 'folder_general', {
+    allFolders: (await h1.deps.getAuthoritativeVault()).folders,
+  });
+  await h1.deps.commitVaultDelta(uid, {
+    upsertResources: [
+      toAndroidCompatibleResource({
+        ...initialAndroidPayload.resources[0],
+        folderId: 'folder_target',
+        folderName: 'Target',
+        category: 'Target',
+        driveFolderId: 'drv_fld_target',
+        updatedAt: Date.now() + 100,
+      }),
+    ],
+  });
+  await h1.deps.saveActivityRecord(uid, {
+    activityId: opA,
+    operationId: opA,
+    operationType: 'move_resource',
+    status: OPERATION_STATES.EXECUTING,
+    lifecycleState: OPERATION_STATES.EXECUTING,
+    timestamp: Date.now(),
+    intendedSteps: [
+      { stepId: 'move_drive_res_pdf_1', service: 'google_drive', action: 'move_drive_file', targetId: 'res_pdf_1', driveFileId: 'drive_file_bio_101', intendedAfter: { folderId: 'folder_target' } },
+      { stepId: 'move_firestore_res_pdf_1', service: 'firestore', action: 'move_resource', targetId: 'res_pdf_1', intendedAfter: { folderId: 'folder_target' } },
+    ],
+    executedSteps: [{ stepId: 'move_drive_res_pdf_1', status: 'completed' }],
+  });
+
+  const recReportA = await recoverInterruptedOperations({
+    ...h1.deps,
+    listActivityHistory: h1.listActivityHistory,
+  });
+  assert.equal(recReportA.recovered.length, 1);
+  assert.equal(recReportA.recovered[0].status, OPERATION_STATES.COMPLETED);
+  assert.equal(recReportA.recovered[0].recoveryStatus, 'reconciled_already_applied');
+
+  // Case B: Drive disconnected during interrupted Drive move -> needs_user_action RECOVERY_REQUIRED
+  const opB = generateSecureOperationId();
+  await h1.deps.saveActivityRecord(uid, {
+    activityId: opB,
+    operationId: opB,
+    operationType: 'move_resource',
+    status: OPERATION_STATES.EXECUTING,
+    lifecycleState: OPERATION_STATES.EXECUTING,
+    timestamp: Date.now(),
+    intendedSteps: [
+      { stepId: 'move_drive_res_pdf_2', service: 'google_drive', action: 'move_drive_file', targetId: 'res_pdf_2', driveFileId: 'drive_file_phys_201', intendedAfter: { folderId: 'folder_target' } },
+      { stepId: 'move_firestore_res_pdf_2', service: 'firestore', action: 'move_resource', targetId: 'res_pdf_2', intendedAfter: { folderId: 'folder_target' } },
+    ],
+    executedSteps: [],
+  });
+  const recReportB = await recoverInterruptedOperations({
+    ...h1.deps,
+    driveTokenValid: false,
+    listActivityHistory: h1.listActivityHistory,
+  });
+  assert.equal(recReportB.needsUserAction.length, 1);
+  assert.equal(recReportB.needsUserAction[0].status, OPERATION_STATES.RECOVERY_REQUIRED);
+  assert.equal(recReportB.needsUserAction[0].recoveryStatus, 'needs_user_action');
+  recordTest(33, 'Browser-refresh recovery reconciles landed operations and safely flags uncompleted Drive steps', true, 'Reconciled Case A + flagged Case B without blind writes');
+} catch (e) {
+  recordTest(33, 'Browser-refresh recovery reconciles landed operations and safely flags uncompleted Drive steps', false, e.message);
+}
+
+// TEST 34: Unverified operation (authoritative read mismatch) cannot return ok:true or COMPLETED
+try {
+  const h = createPhase21Harness();
+  let reads = 0;
+  const corruptedReadVault = async () => {
+    reads++;
+    const v = await h.deps.getAuthoritativeVault();
+    if (reads >= 2) {
+      // Simulate post-write verification detecting unexpected mutation on unrelated resource
+      v.rawPayload.habits = [];
+    }
+    return v;
+  };
+
+  const res = await executeManagedOperation({
+    ...h.deps,
+    getAuthoritativeVault: corruptedReadVault,
+    operationType: 'toggle_favorite',
+    params: { resourceId: 'res_pdf_1', isFavorite: true },
+    throwOnError: false,
+  });
+
+  assert.equal(res.ok, false);
+  assert.equal(res.verificationResults.verified, false);
+  assert.notEqual(res.lifecycleState, OPERATION_STATES.COMPLETED);
+  assert.ok(res.verificationResults.issues.some((i) => i.includes('habits')));
+  recordTest(34, 'Unverified post-write authoritative state blocks COMPLETED and ok:true', true, 'Android section mismatch caught in VERIFYING');
+} catch (e) {
+  recordTest(34, 'Unverified post-write authoritative state blocks COMPLETED and ok:true', false, e.message);
+}
+
+// TEST 35: Ambiguous natural-language target rejected safely before execution
+try {
+  const dupFolders = [
+    ...initialAndroidPayload.folders,
+    { id: 'fld_sem1', name: 'Sem 1', parentId: null, createdAt: 10, updatedAt: 10 },
+    { id: 'fld_sem2', name: 'Sem 2', parentId: null, createdAt: 10, updatedAt: 10 },
+    { id: 'fld_notes_1', name: 'Notes', parentId: 'fld_sem1', createdAt: 11, updatedAt: 11 },
+    { id: 'fld_notes_2', name: 'Notes', parentId: 'fld_sem2', createdAt: 12, updatedAt: 12 },
+  ];
+  const dupRes = [
+    ...initialAndroidPayload.resources,
+    { ...initialAndroidPayload.resources[0], id: 'res_pdf_dup', updatedAt: 1733480099000 },
+  ];
+  const ambPlan = buildOrganizationPlan({
+    existingResources: dupRes,
+    existingFolders: dupFolders,
+    foldersToCreate: [],
+    moves: [{ resourceIdOrTitle: 'Cellular_Biology_Lecture1.pdf', targetFolderIdOrName: 'Notes' }],
+  });
+  assert.equal(ambPlan.valid, false);
+  assert.ok(ambPlan.errors.some((e) => /ambiguous/i.test(e)));
+  recordTest(35, 'Ambiguous resource title and ambiguous folder name rejected before execution', true, 'Plan rejected with disambiguation errors');
+} catch (e) {
+  recordTest(35, 'Ambiguous resource title and ambiguous folder name rejected before execution', false, e.message);
+}
+
+// TEST 36: Destructive action without exact ID or without confirmation fails closed
+try {
+  const h = createPhase21Harness();
+  await assert.rejects(
+    () =>
+      executeManagedOperation({
+        ...h.deps,
+        consumeConfirmation: null,
+        operationType: 'delete_resource',
+        params: { resourceId: 'res_pdf_1' },
+        throwOnError: true,
+      }),
+    /Confirmation transaction required/i
+  );
+
+  await assert.rejects(
+    () =>
+      executeManagedOperation({
+        ...h.deps,
+        operationType: 'delete_resource',
+        params: { title: 'Cellular_Biology_Lecture1.pdf' },
+        requireConfirmation: true,
+        throwOnError: true,
+      }),
+    /Exact resourceId is required/i
+  );
+  assert.equal(h.getCounters().commitCalls, 0);
+  recordTest(36, 'Destructive action without exact ID or confirmation fails closed', true, 'No deletion executed');
+} catch (e) {
+  recordTest(36, 'Destructive action without exact ID or confirmation fails closed', false, e.message);
+}
+
+// TEST 37: Undo reverts both Firestore and Drive parents and checks post-undo Drive parent
+try {
+  const h = createPhase21Harness({
+    ...initialAndroidPayload,
+    folders: [
+      { id: 'folder_general', name: 'General', parentId: null, driveFolderId: 'drive_root_diary75', createdAt: 100, updatedAt: 100 },
+      { id: 'folder_phys', name: 'Physics', parentId: null, driveFolderId: 'drv_fld_phys', createdAt: 200, updatedAt: 200 },
+    ],
+  });
+  const moveOp = await executeManagedOperation({
+    ...h.deps,
+    operationType: 'move_resource',
+    params: { resourceId: 'res_pdf_2', targetFolderIdOrName: 'folder_phys' },
+  });
+  assert.equal(moveOp.ok, true);
+  assert.deepEqual((await h.getDriveItem('drive_file_phys_201')).parents, ['drv_fld_phys']);
+
+  const undoRes = await revertOrganizationActivity({
+    ...h.deps,
+    activityId: moveOp.activityId,
+  });
+  assert.equal(undoRes.ok, true);
+  assert.equal(undoRes.revertedCount, 1);
+  assert.deepEqual((await h.getDriveItem('drive_file_phys_201')).parents, ['drive_root_diary75']);
+  const afterVault = await h.deps.getAuthoritativeVault();
+  assert.equal(afterVault.resources.find((r) => r.id === 'res_pdf_2').folderId, 'folder_general');
+  recordTest(37, 'Undo reverts Firestore and Drive parents and passes verification', true, 'Drive parent + Firestore folderId restored');
+} catch (e) {
+  recordTest(37, 'Undo reverts Firestore and Drive parents and passes verification', false, e.message);
+}
+
+// TEST 38: Controlled regression test for forensic incident act_1796589781593_prwus (res_1796582689859_b70n)
+try {
+  const incidentPayload = {
+    ...initialAndroidPayload,
+    folders: [
+      {
+        id: 'folder_1796582597858_itbe',
+        name: 'Previous Papers',
+        parentId: null,
+        driveFolderId: 'drv_fld_prev_papers',
+        createdAt: 1796582597858,
+        updatedAt: 1796582597858,
+      },
+    ],
+    resources: [
+      {
+        ...initialAndroidPayload.resources[0],
+        id: 'res_1796582689859_b70n',
+        title: 'Answer_Sheet_Scan.pdf',
+        fileName: 'Answer_Sheet_Scan.pdf',
+        folderId: 'folder_1796582597858_itbe',
+        folderName: 'Previous Papers',
+        driveFileId: 'drv_file_b70n',
+        driveFolderId: 'drv_fld_prev_papers',
+        createdAt: 1796582689859,
+        updatedAt: 1796582689859,
+      },
+    ],
+  };
+
+  const h = createPhase21Harness(incidentPayload);
+  const newAnsFolder = {
+    id: 'folder_1796589781592_9eeh',
+    name: 'Answer Sheets',
+    parentId: null,
+    description: 'Exam answer sheets',
+    icon: '📁',
+    driveFolderId: '',
+    createdAt: 1796589781592,
+    updatedAt: 1796589781592,
+  };
+  const plan = {
+    valid: true,
+    errors: [],
+    planSummary: 'Create Answer Sheets folder and move Answer_Sheet_Scan.pdf',
+    foldersToCreate: [newAnsFolder],
+    moves: [
+      {
+        resourceId: 'res_1796582689859_b70n',
+        title: 'Answer_Sheet_Scan.pdf',
+        driveFileId: 'drv_file_b70n',
+        previousDriveFolderId: 'drv_fld_prev_papers',
+        fromFolderId: 'folder_1796582597858_itbe',
+        fromFolderName: 'Previous Papers',
+        toFolderId: 'folder_1796589781592_9eeh',
+        toFolderName: 'Answer Sheets',
+      },
+    ],
+    beforeState: {
+      resourceAssignments: [
+        {
+          resourceId: 'res_1796582689859_b70n',
+          title: 'Answer_Sheet_Scan.pdf',
+          previousFolderId: 'folder_1796582597858_itbe',
+          previousFolderName: 'Previous Papers',
+          previousDriveFolderId: 'drv_fld_prev_papers',
+          driveFileId: 'drv_file_b70n',
+        },
+      ],
+    },
+  };
+
+  // Track whether context.allFolders includes the newly created folder_1796589781592_9eeh
+  let sawNewFolderInContext = false;
+  const wrappedMoveDrive = async (driveFileId, targetFolderId, prevFolderId, ctx = {}) => {
+    sawNewFolderInContext = Boolean(ctx.allFolders?.some((f) => f.id === 'folder_1796589781592_9eeh'));
+    return await h.deps.moveDriveFile(driveFileId, targetFolderId, prevFolderId, ctx);
+  };
+
+  const orgRes = await executeManagedOperation({
+    ...h.deps,
+    moveDriveFile: wrappedMoveDrive,
+    opId: 'act_1796589781593_prwus',
+    operationType: 'organize_resources',
+    plan,
+    throwOnError: false,
+  });
+
+  assert.equal(orgRes.ok, true);
+  assert.equal(sawNewFolderInContext, true, 'Newly created folder_1796589781592_9eeh must be visible in context.allFolders');
+  assert.deepEqual((await h.getDriveItem('drv_file_b70n')).parents, ['drv_fld_folder_1796589781592_9eeh']);
+  const afterVault = await h.deps.getAuthoritativeVault();
+  const movedDoc = afterVault.resources.find((r) => r.id === 'res_1796582689859_b70n');
+  assert.equal(movedDoc.folderId, 'folder_1796589781592_9eeh');
+  assert.equal(movedDoc.driveFolderId, 'drv_fld_folder_1796589781592_9eeh');
+
+  // Also test failure path when Drive fails mid-incident -> must never falsely claim verified
+  const hFail = createPhase21Harness(incidentPayload);
+  const resFail = await executeManagedOperation({
+    ...hFail.deps,
+    moveDriveFile: async () => {
+      throw new Error('Drive API 503 during Answer Sheets move');
+    },
+    opId: 'act_1796589781593_prwus_fail',
+    operationType: 'organize_resources',
+    plan,
+    throwOnError: false,
+  });
+  assert.equal(resFail.ok, false);
+  assert.equal(resFail.lifecycleState, OPERATION_STATES.RECOVERY_REQUIRED);
+  assert.equal(resFail.recoveryRequired, true);
+  recordTest(38, 'Regression test act_1796589781593_prwus: new folder resolved for Drive move and Drive failure fails closed', true, 'context.allFolders resolved new folder + Drive failure flagged RECOVERY_REQUIRED');
+} catch (e) {
+  recordTest(38, 'Regression test act_1796589781593_prwus: new folder resolved for Drive move and Drive failure fails closed', false, e.message);
+}
+
+// TEST 39: vault-sync clock skew repair via advanceMonotonicTimestamp & skippedResourceIds reporting
+try {
+  const futureTime = Date.now() + 3600000;
+  const skewedTs = advanceMonotonicTimestamp(futureTime, Date.now());
+  assert.ok(skewedTs > futureTime, 'Monotonic timestamp must strictly exceed skewed existing.updatedAt');
+
+  let vaultDoc = {
+    userId: uid,
+    lastUpdatedEpochMs: futureTime,
+    payloadJson: JSON.stringify({
+      folders: [{ id: 'folder_general', name: 'General', updatedAt: 1000 }],
+      resources: [{ id: 'res_skew', title: 'Skewed', folderId: 'folder_general', updatedAt: futureTime }],
+    }),
+  };
+
+  // Explicit stale timestamp fails and reports skippedResourceIds instead of silent drop
+  const skippedTx = await runVaultDeltaTransaction({
+    uid,
+    getSnapshot: async () => ({ exists: true, data: structuredClone(vaultDoc) }),
+    writeSnapshot: async (d) => {
+      vaultDoc = d;
+    },
+    deltaOps: {
+      upsertResources: [{ id: 'res_skew', title: 'NewTitle', folderId: 'folder_general', updatedAt: Date.now() }],
+    },
+  });
+  assert.deepEqual(skippedTx.skippedResourceIds, ['res_skew']);
+
+  // Monotonic timestamp succeeds cleanly
+  const appliedTx = await runVaultDeltaTransaction({
+    uid,
+    getSnapshot: async () => ({ exists: true, data: structuredClone(vaultDoc) }),
+    writeSnapshot: async (d) => {
+      vaultDoc = d;
+    },
+    deltaOps: {
+      upsertResources: [{ id: 'res_skew', title: 'UpdatedTitle', folderId: 'folder_general', updatedAt: skewedTs }],
+    },
+  });
+  assert.deepEqual(appliedTx.appliedResourceIds, ['res_skew']);
+  recordTest(39, 'Clock-skewed resource updates advance monotonically and stale overwrites report skippedResourceIds', true, 'Monotonic update applied cleanly');
+} catch (e) {
+  recordTest(39, 'Clock-skewed resource updates advance monotonically and stale overwrites report skippedResourceIds', false, e.message);
+}
+
+// TEST 40: Canonical state hash handles legacy resources without checksum while failing closed on missing metadata
+try {
+  const legacyResources = [
+    {
+      id: 'res_legacy_1',
+      title: 'Old Lecture PDF',
+      fileName: 'lecture.pdf',
+      driveFileId: 'drv_old_1',
+      sizeBytes: 1024,
+      folderId: 'folder_general',
+      createdAt: 1700000000000,
+    },
+  ];
+  const h1 = await computeCanonicalStateHash('delete_resource', ['res_legacy_1'], [], legacyResources, []);
+  const h2 = await computeCanonicalStateHash('delete_resource', ['res_legacy_1'], [], legacyResources, []);
+  assert.equal(h1.length, 64);
+  assert.equal(h1, h2);
+
+  // Missing resource -> fail closed
+  await assert.rejects(
+    () => computeCanonicalStateHash('delete_resource', ['missing_res'], [], legacyResources, []),
+    /Fail-closed.*not found/i
+  );
+
+  // Missing version timestamp -> fail closed
+  await assert.rejects(
+    () =>
+      computeCanonicalStateHash(
+        'delete_resource',
+        ['res_no_ver'],
+        [],
+        [{ id: 'res_no_ver', title: 'Broken', folderId: 'folder_general' }],
+        []
+      ),
+    /Missing critical version metadata/i
+  );
+  recordTest(40, 'Canonical state hash accepts legacy resources deterministically and fails closed on missing integrity metadata', true, 'SHA-256 verified');
+} catch (e) {
+  recordTest(40, 'Canonical state hash handles legacy resources deterministically and fails closed on missing integrity metadata', false, e.message);
 }
 
 console.log('\n========================================');

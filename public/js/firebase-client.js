@@ -11,6 +11,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   onSnapshot,
   setDoc,
@@ -47,6 +48,11 @@ import {
   runVaultDeltaTransaction,
 } from './vault-sync.js';
 import { normalizeTokens } from './mimi-search.js';
+import {
+  runOperationReservationTransaction,
+  runConfirmationConsumptionTransaction,
+  mergeJournalStepUpdate,
+} from './mimi-organization.js';
 
 export {
   isWebDownloadUrl,
@@ -641,20 +647,53 @@ export async function deleteMemoryRecord(uid, memoryId) {
   }
 }
 
-// Mimi Durable Activity History under users/{uid}/mimi_activity/{activityId}
-export async function saveActivityRecord(uid, activity) {
-  if (!db || !uid) throw new Error('Sign in with Google to record activity.');
-  if (!activity?.activityId) throw new Error('Missing activityId.');
-
-  const cleanActivity = {
-    activityId: String(activity.activityId),
+// Mimi Durable Activity History & Execution Journal under users/{uid}/mimi_activity/{activityId}
+function sanitizeActivityForFirestore(uid, activity) {
+  const docId = String(activity.activityId || activity.operationId || '').trim();
+  if (!docId) throw new Error('Missing activityId.');
+  const now = Date.now();
+  return {
+    activityId: docId,
+    operationId: String(activity.operationId || docId),
+    ownerUid: String(activity.ownerUid || uid),
     conversationId: String(activity.conversationId || ''),
     operationType: String(activity.operationType || 'organization'),
-    timestamp: Number(activity.timestamp) || Date.now(),
-    status: String(activity.status || 'success'), // success | partial | failed | in_progress
+    payloadHash: String(activity.payloadHash || ''),
+    requestHash: String(activity.requestHash || ''),
+    timestamp: Number(activity.timestamp) || now,
+    createdAt: Number(activity.createdAt) || Number(activity.timestamp) || now,
+    updatedAt: Number(activity.updatedAt) || now,
+    ...(activity.startedAt ? { startedAt: Number(activity.startedAt) } : {}),
+    ...(activity.completedAt ? { completedAt: Number(activity.completedAt) } : {}),
+    ...(activity.recoveredAt ? { recoveredAt: Number(activity.recoveredAt) } : {}),
+    status: String(activity.status || 'PLANNED'),
+    lifecycleState: String(activity.lifecycleState || activity.status || 'PLANNED'),
     summary: String(activity.summary || '').trim(),
     affectedResourceIds: Array.isArray(activity.affectedResourceIds) ? activity.affectedResourceIds : [],
     affectedFolderIds: Array.isArray(activity.affectedFolderIds) ? activity.affectedFolderIds : [],
+    targetResourceIds: Array.isArray(activity.targetResourceIds)
+      ? activity.targetResourceIds
+      : Array.isArray(activity.affectedResourceIds)
+        ? activity.affectedResourceIds
+        : [],
+    targetFolderIds: Array.isArray(activity.targetFolderIds)
+      ? activity.targetFolderIds
+      : Array.isArray(activity.affectedFolderIds)
+        ? activity.affectedFolderIds
+        : [],
+    intendedChanges:
+      activity.intendedChanges && typeof activity.intendedChanges === 'object' ? activity.intendedChanges : {},
+    intendedSteps: Array.isArray(activity.intendedSteps) ? activity.intendedSteps : [],
+    executedSteps: Array.isArray(activity.executedSteps) ? activity.executedSteps : [],
+    firestoreStatus: String(activity.firestoreStatus || 'pending'),
+    driveStatus: String(activity.driveStatus || 'not_applicable'),
+    recoveryRequired: Boolean(activity.recoveryRequired),
+    recoveryStatus: String(activity.recoveryStatus || ''),
+    recoveryReason: String(activity.recoveryReason || ''),
+    recoveryAttempts: Number(activity.recoveryAttempts) || 0,
+    confirmationStatus: String(activity.confirmationStatus || ''),
+    claimToken: String(activity.claimToken || ''),
+    attemptCount: Number(activity.attemptCount) || 1,
     beforeState: activity.beforeState && typeof activity.beforeState === 'object' ? activity.beforeState : {},
     afterState: activity.afterState && typeof activity.afterState === 'object' ? activity.afterState : {},
     successfulOperations: Array.isArray(activity.successfulOperations) ? activity.successfulOperations : [],
@@ -665,6 +704,11 @@ export async function saveActivityRecord(uid, activity) {
         : {},
     errorDetails: String(activity.errorDetails || ''),
   };
+}
+
+export async function saveActivityRecord(uid, activity) {
+  if (!db || !uid) throw new Error('Sign in with Google to record activity.');
+  const cleanActivity = sanitizeActivityForFirestore(uid, activity);
 
   try {
     const actRef = doc(db, 'users', uid, 'mimi_activity', cleanActivity.activityId);
@@ -676,14 +720,65 @@ export async function saveActivityRecord(uid, activity) {
   }
 }
 
+export async function reserveOperationTransaction({
+  uid,
+  operationId,
+  record,
+  payloadHash,
+  requestHash = '',
+  allowRecoveryRetry = false,
+  allowRetryFailed = false,
+}) {
+  if (!db || !uid || !operationId) {
+    throw new Error('Fail-closed: Firestore and operationId required for atomic reservation.');
+  }
+  const actRef = doc(db, 'users', uid, 'mimi_activity', operationId);
+  return await runTransaction(db, async (tx) => {
+    return await runOperationReservationTransaction({
+      uid,
+      operationId,
+      record: sanitizeActivityForFirestore(uid, { ...record, activityId: operationId, operationId }),
+      payloadHash,
+      requestHash,
+      allowRecoveryRetry,
+      allowRetryFailed,
+      getSnapshot: async () => {
+        const snap = await tx.get(actRef);
+        return { exists: snap.exists(), data: snap.exists() ? snap.data() || {} : {} };
+      },
+      writeSnapshot: async (docToWrite) => {
+        tx.set(actRef, sanitizeActivityForFirestore(uid, docToWrite), { merge: true });
+      },
+    });
+  });
+}
+
+export async function updateActivityJournalStepTransaction(uid, operationId, stepPatch = null, topLevelPatch = {}) {
+  if (!db || !uid || !operationId) return null;
+  const actRef = doc(db, 'users', uid, 'mimi_activity', operationId);
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(actRef);
+    const existing = snap.exists() ? snap.data() || {} : { activityId: operationId, operationId, ownerUid: uid };
+    const merged = mergeJournalStepUpdate(existing, stepPatch, topLevelPatch);
+    const clean = sanitizeActivityForFirestore(uid, merged);
+    tx.set(actRef, clean, { merge: true });
+    return clean;
+  });
+}
+
 export async function getActivityRecord(uid, activityId) {
   if (!db || !uid || !activityId) return null;
   try {
-    const snap = await getDoc(doc(db, 'users', uid, 'mimi_activity', activityId));
+    const snap = await getDocFromServer(doc(db, 'users', uid, 'mimi_activity', activityId));
     return snap.exists() ? snap.data() : null;
-  } catch (err) {
-    recordSubcollectionWarning('mimi_activity', err);
-    return null;
+  } catch {
+    try {
+      const snap = await getDoc(doc(db, 'users', uid, 'mimi_activity', activityId));
+      return snap.exists() ? snap.data() : null;
+    } catch (err) {
+      recordSubcollectionWarning('mimi_activity', err);
+      return null;
+    }
   }
 }
 
@@ -704,10 +799,11 @@ export async function listActivityHistory(uid, { maxItems = 20, operationType = 
   }
 }
 
-// Authoritative Vault fetch directly from Firestore (bypassing in-memory cache for pre/post-flight verification)
-export async function fetchAuthoritativeVault(uid) {
-  if (!db || !uid) return { exists: false, resources: [], folders: [], rawPayload: {} };
-  const snap = await getDoc(doc(db, 'users', uid, 'sync', 'diary_vault'));
+// Authoritative Vault fetch directly from Firestore server (bypassing IndexedDB cache for pre/post-flight verification)
+export async function fetchAuthoritativeVault(uid, { serverOnly = true } = {}) {
+  if (!db || !uid) throw new Error('Fail-closed: Sign in with Google required for authoritative vault verification.');
+  const vaultRef = doc(db, 'users', uid, 'sync', 'diary_vault');
+  const snap = serverOnly ? await getDocFromServer(vaultRef) : await getDoc(vaultRef);
   if (!snap.exists()) {
     return { exists: false, resources: [], folders: [], rawPayload: {}, summary: {}, lastUpdatedEpochMs: 0 };
   }
@@ -728,6 +824,18 @@ export async function fetchAuthoritativeVault(uid) {
     summary: data.summary || {},
     lastUpdatedEpochMs: Number(data.lastUpdatedEpochMs) || 0,
   };
+}
+
+export async function fetchAuthoritativeResourceRecord(uid, resourceId) {
+  if (!db || !uid || !resourceId) return null;
+  const snap = await getDocFromServer(doc(db, 'users', uid, 'resources', resourceId));
+  return snap.exists() ? snap.data() : null;
+}
+
+export async function fetchAuthoritativeSearchIndexRecord(uid, resourceId) {
+  if (!db || !uid || !resourceId) return null;
+  const snap = await getDocFromServer(doc(db, 'users', uid, 'resource_search_index', resourceId));
+  return snap.exists() ? snap.data() : null;
 }
 
 // Independent Resource Search Index (users/{uid}/resource_search_index/{resourceId})
@@ -822,13 +930,16 @@ export async function reconcileSearchIndex(uid, resources = [], extractedCache =
 export async function saveConfirmationRecord(uid, confirmation) {
   if (!db || !uid) throw new Error('Sign in with Google required for confirmation.');
   if (!confirmation?.opId) throw new Error('Missing operation ID for confirmation.');
+  if (!confirmation?.stateHash || confirmation.stateHash === 'hash_error') {
+    throw new Error('Fail-closed: Valid canonical stateHash required for confirmation record.');
+  }
   const record = {
     opId: String(confirmation.opId),
     userId: String(uid),
     actionType: String(confirmation.actionType || 'organization'),
-    affectedResourceIds: Array.isArray(confirmation.affectedResourceIds) ? confirmation.affectedResourceIds : [],
-    targetFolderIds: Array.isArray(confirmation.targetFolderIds) ? confirmation.targetFolderIds : [],
-    stateHash: String(confirmation.stateHash || ''),
+    affectedResourceIds: Array.isArray(confirmation.affectedResourceIds) ? confirmation.affectedResourceIds.map(String) : [],
+    targetFolderIds: Array.isArray(confirmation.targetFolderIds) ? confirmation.targetFolderIds.map(String) : [],
+    stateHash: String(confirmation.stateHash),
     createdAt: Number(confirmation.createdAt) || Date.now(),
     expiresAt: Number(confirmation.expiresAt) || (Date.now() + 15 * 60 * 1000),
     status: 'PENDING',
@@ -838,35 +949,46 @@ export async function saveConfirmationRecord(uid, confirmation) {
   return record;
 }
 
-export async function consumeConfirmationTransaction(uid, opId, expectedAction, expectedResourceIds = [], expectedFolderIds = [], expectedStateHash = '') {
+export async function cancelConfirmationRecord(uid, opId) {
+  if (!db || !uid || !opId) return;
+  const confRef = doc(db, 'users', uid, 'mimi_confirmations', opId);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(confRef);
+    if (!snap.exists()) return;
+    const data = snap.data() || {};
+    if (data.status === 'PENDING') {
+      tx.set(confRef, { ...data, status: 'CANCELLED', cancelledAt: Date.now() }, { merge: true });
+    }
+  }).catch(() => {});
+}
+
+export async function consumeConfirmationTransaction(
+  uid,
+  opId,
+  expectedAction,
+  expectedResourceIds = [],
+  expectedFolderIds = [],
+  expectedStateHash = ''
+) {
   if (!db || !uid || !opId) throw new Error('Invalid parameters for confirmation consumption.');
   const confRef = doc(db, 'users', uid, 'mimi_confirmations', opId);
 
   return await runTransaction(db, async (tx) => {
-    const snap = await tx.get(confRef);
-    if (!snap.exists()) {
-      throw new Error(`Confirmation record "${opId}" not found.`);
-    }
-    const data = snap.data() || {};
-    if (data.userId !== uid) {
-      throw new Error('Operation ownership mismatch.');
-    }
-    if (data.status !== 'PENDING') {
-      throw new Error(`Confirmation "${opId}" is no longer pending (status: ${data.status}). Replay or concurrent consumption blocked.`);
-    }
-    if (Date.now() > Number(data.expiresAt)) {
-      tx.set(confRef, { ...data, status: 'EXPIRED' }, { merge: true });
-      throw new Error(`Confirmation "${opId}" has expired.`);
-    }
-    if (data.actionType !== expectedAction) {
-      throw new Error(`Confirmation action mismatch: expected "${expectedAction}", got "${data.actionType}".`);
-    }
-    if (data.stateHash !== expectedStateHash) {
-      throw new Error('Resource state has changed since confirmation was issued. Operation must be re-planned.');
-    }
-
-    tx.set(confRef, { ...data, status: 'CONSUMED', consumedAt: Date.now() }, { merge: true });
-    return { ok: true, confirmed: data };
+    return await runConfirmationConsumptionTransaction({
+      uid,
+      opId,
+      expectedAction,
+      expectedResourceIds,
+      expectedFolderIds,
+      expectedStateHash,
+      getSnapshot: async () => {
+        const snap = await tx.get(confRef);
+        return { exists: snap.exists(), data: snap.exists() ? snap.data() || {} : {} };
+      },
+      writeSnapshot: async (updated) => {
+        tx.set(confRef, updated, { merge: true });
+      },
+    });
   });
 }
 
