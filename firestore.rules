@@ -1,0 +1,335 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared helper primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isSignedInOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidDocId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 256
+        && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isValidSha256Hex(val) {
+      return val is string && val.matches('^[a-fA-F0-9]{64}$');
+    }
+
+    function isEmptyOrSha256Hex(val) {
+      return val is string && (val == '' || isValidSha256Hex(val));
+    }
+
+    function isAllowedActionType(actionType) {
+      return actionType is string && actionType in [
+        'organization',
+        'organize_resources',
+        'create_folder',
+        'move_resource',
+        'delete_resource',
+        'delete_folder',
+        'undo_organization',
+        'create_note',
+        'save_study_summary',
+        'add_tags',
+        'toggle_favorite'
+      ];
+    }
+
+    // mimi_confirmations validation helpers
+    function isValidConfirmationBase(data, opId, userId) {
+      return data.keys().hasAll([
+          'opId', 'userId', 'actionType', 'affectedResourceIds',
+          'targetFolderIds', 'stateHash', 'createdAt', 'expiresAt', 'status'
+        ])
+        && data.opId is string && data.opId == opId
+        && data.userId is string && data.userId == userId
+        && isAllowedActionType(data.actionType)
+        && data.affectedResourceIds is list
+        && data.affectedResourceIds.size() <= 500
+        && (data.affectedResourceIds.size() == 0 || (data.affectedResourceIds[0] is string && data.affectedResourceIds[data.affectedResourceIds.size() - 1] is string))
+        && data.targetFolderIds is list
+        && data.targetFolderIds.size() <= 200
+        && (data.targetFolderIds.size() == 0 || (data.targetFolderIds[0] is string && data.targetFolderIds[data.targetFolderIds.size() - 1] is string))
+        && isValidSha256Hex(data.stateHash)
+        && data.createdAt is number && data.createdAt > 0
+        && data.expiresAt is number && data.expiresAt > data.createdAt
+        && data.expiresAt <= data.createdAt + 86400000;
+    }
+
+    function isValidConfirmationDoc(data, opId, userId) {
+      return isValidConfirmationBase(data, opId, userId)
+        && data.keys().hasOnly([
+          'opId', 'userId', 'actionType', 'affectedResourceIds',
+          'targetFolderIds', 'stateHash', 'createdAt', 'expiresAt', 'status',
+          'consumedAt', 'cancelledAt', 'expiredAt'
+        ])
+        && (
+          (data.status == 'PENDING'
+            && !('consumedAt' in data)
+            && !('cancelledAt' in data)
+            && !('expiredAt' in data)) ||
+          (data.status == 'CONSUMED'
+            && 'consumedAt' in data && data.consumedAt is number && data.consumedAt > 0
+            && !('cancelledAt' in data)
+            && !('expiredAt' in data)) ||
+          (data.status == 'CANCELLED'
+            && 'cancelledAt' in data && data.cancelledAt is number && data.cancelledAt > 0
+            && !('consumedAt' in data)
+            && !('expiredAt' in data)) ||
+          (data.status == 'EXPIRED'
+            && 'expiredAt' in data && data.expiredAt is number && data.expiredAt > 0
+            && !('consumedAt' in data)
+            && !('cancelledAt' in data))
+        );
+    }
+
+    // mimi_activity validation helpers
+    function isValidActivityStatusPair(st, lc) {
+      return (st == lc && st in [
+          'PLANNED', 'AWAITING_CONFIRMATION', 'EXECUTING', 'VERIFYING',
+          'COMPLETED', 'PARTIALLY_COMPLETED', 'RECOVERY_REQUIRED',
+          'RECOVERING', 'FAILED', 'CANCELLED', 'EXPIRED'
+        ])
+        || (st == 'EXECUTING' && lc == 'VERIFYING')
+        || (st == 'in_progress' && lc in ['EXECUTING', 'VERIFYING', 'in_progress'])
+        || (st == 'success' && lc == 'COMPLETED')
+        || (st == 'partial' && lc in ['PARTIALLY_COMPLETED', 'RECOVERY_REQUIRED', 'partial'])
+        || (st == 'failed' && lc in ['FAILED', 'RECOVERY_REQUIRED', 'failed']);
+    }
+
+    function hasRequiredActivityKeys(keys) {
+      return keys.hasAll([
+        'activityId', 'operationId', 'ownerUid', 'conversationId', 'operationType',
+        'payloadHash', 'requestHash', 'timestamp', 'createdAt', 'updatedAt',
+        'status', 'lifecycleState', 'summary',
+        'affectedResourceIds', 'affectedFolderIds', 'targetResourceIds', 'targetFolderIds',
+        'intendedChanges', 'intendedSteps', 'executedSteps',
+        'firestoreStatus', 'driveStatus',
+        'recoveryRequired', 'recoveryStatus', 'recoveryReason', 'recoveryAttempts',
+        'confirmationStatus', 'claimToken', 'attemptCount',
+        'beforeState', 'afterState', 'successfulOperations', 'failedOperations',
+        'verificationResults', 'errorDetails'
+      ]);
+    }
+
+    function hasOnlyAllowedActivityKeys(keys) {
+      return keys.hasOnly([
+        'activityId', 'operationId', 'ownerUid', 'conversationId', 'operationType',
+        'payloadHash', 'requestHash', 'timestamp', 'createdAt', 'updatedAt',
+        'startedAt', 'completedAt', 'recoveredAt',
+        'status', 'lifecycleState', 'summary',
+        'affectedResourceIds', 'affectedFolderIds', 'targetResourceIds', 'targetFolderIds',
+        'intendedChanges', 'intendedSteps', 'executedSteps',
+        'firestoreStatus', 'driveStatus',
+        'recoveryRequired', 'recoveryStatus', 'recoveryReason', 'recoveryAttempts',
+        'confirmationStatus', 'claimToken', 'attemptCount',
+        'beforeState', 'afterState', 'successfulOperations', 'failedOperations',
+        'verificationResults', 'errorDetails'
+      ]);
+    }
+
+    function isValidActivitySecurityCore(data, activityId, userId) {
+      return data.activityId == activityId
+        && isValidDocId(data.operationId)
+        && data.ownerUid == userId
+        && isAllowedActionType(data.operationType)
+        && isEmptyOrSha256Hex(data.payloadHash)
+        && isEmptyOrSha256Hex(data.requestHash)
+        && data.timestamp is number && data.timestamp > 0
+        && data.createdAt is number && data.createdAt > 0
+        && data.updatedAt is number && data.updatedAt >= data.createdAt
+        && isValidActivityStatusPair(data.status, data.lifecycleState)
+        && data.firestoreStatus in ['pending', 'in_progress', 'completed', 'partial', 'failed', 'skipped', 'not_applicable']
+        && data.driveStatus in ['pending', 'in_progress', 'completed', 'partial', 'failed', 'skipped', 'skipped_disconnected', 'not_applicable']
+        && data.recoveryRequired is bool
+        && data.recoveryAttempts is number && data.recoveryAttempts >= 0
+        && data.confirmationStatus in ['', 'PENDING', 'CONSUMED', 'REJECTED', 'NOT_REQUIRED', 'CANCELLED', 'EXPIRED']
+        && data.attemptCount is number && data.attemptCount >= 1;
+    }
+
+    function isValidActivityTypes(data) {
+      return data.conversationId is string && data.conversationId.size() <= 256
+        && data.summary is string && data.summary.size() <= 2000
+        && (!('startedAt' in data) || (data.startedAt is number && data.startedAt > 0))
+        && (!('completedAt' in data) || (data.completedAt is number && data.completedAt > 0))
+        && (!('recoveredAt' in data) || (data.recoveredAt is number && data.recoveredAt > 0))
+        && data.affectedResourceIds is list && data.affectedResourceIds.size() <= 1000
+        && data.affectedFolderIds is list && data.affectedFolderIds.size() <= 500
+        && data.targetResourceIds is list && data.targetResourceIds.size() <= 1000
+        && data.targetFolderIds is list && data.targetFolderIds.size() <= 500
+        && data.intendedChanges is map
+        && data.intendedSteps is list && data.intendedSteps.size() <= 2000
+        && data.executedSteps is list && data.executedSteps.size() <= 2000
+        && data.recoveryStatus is string && data.recoveryStatus.size() <= 128
+        && data.recoveryReason is string && data.recoveryReason.size() <= 2000
+        && data.claimToken is string && data.claimToken.size() <= 128
+        && data.beforeState is map
+        && data.afterState is map
+        && data.successfulOperations is list && data.successfulOperations.size() <= 2000
+        && data.failedOperations is list && data.failedOperations.size() <= 2000
+        && data.verificationResults is map
+        && data.errorDetails is string && data.errorDetails.size() <= 4000;
+    }
+
+    function isValidActivityCreate(inc, activityId, userId) {
+      return hasRequiredActivityKeys(inc.keys())
+        && hasOnlyAllowedActivityKeys(inc.keys())
+        && (
+          (inc.status in ['PLANNED', 'AWAITING_CONFIRMATION', 'EXECUTING', 'in_progress']
+            && isValidSha256Hex(inc.payloadHash)) ||
+          (inc.status in ['FAILED', 'failed']
+            && isEmptyOrSha256Hex(inc.payloadHash))
+        )
+        && isValidActivitySecurityCore(inc, activityId, userId)
+        && isValidActivityTypes(inc);
+    }
+
+    function isValidActivityStatusTransition(ex, inc) {
+      return (ex.status == 'PLANNED'
+          && inc.status in ['AWAITING_CONFIRMATION', 'EXECUTING', 'in_progress', 'CANCELLED', 'EXPIRED', 'FAILED', 'failed'])
+        || (ex.status == 'AWAITING_CONFIRMATION'
+          && inc.status in ['EXECUTING', 'in_progress', 'CANCELLED', 'EXPIRED', 'FAILED', 'failed'])
+        || (ex.status in ['EXECUTING', 'in_progress']
+          && inc.status in ['EXECUTING', 'in_progress', 'VERIFYING', 'COMPLETED', 'success', 'PARTIALLY_COMPLETED', 'partial', 'RECOVERY_REQUIRED', 'FAILED', 'failed', 'EXPIRED'])
+        || (ex.status == 'VERIFYING'
+          && inc.status in ['VERIFYING', 'COMPLETED', 'success', 'PARTIALLY_COMPLETED', 'partial', 'RECOVERY_REQUIRED', 'FAILED', 'failed'])
+        || (ex.status in ['PARTIALLY_COMPLETED', 'partial', 'RECOVERY_REQUIRED']
+          && inc.status in ['RECOVERING', 'RECOVERY_REQUIRED', 'PARTIALLY_COMPLETED', 'partial', 'COMPLETED', 'success', 'FAILED', 'failed'])
+        || (ex.status == 'RECOVERING'
+          && inc.status in ['RECOVERING', 'VERIFYING', 'COMPLETED', 'success', 'PARTIALLY_COMPLETED', 'partial', 'RECOVERY_REQUIRED', 'FAILED', 'failed'])
+        || (ex.status in ['FAILED', 'failed'] && (
+          ('recoveryRequired' in ex && ex.recoveryRequired == true
+            && inc.status in ['RECOVERING', 'RECOVERY_REQUIRED']) ||
+          (inc.status in ['PLANNED', 'EXECUTING', 'in_progress']
+            && isValidSha256Hex(inc.payloadHash)
+            && (!('attemptCount' in ex) || !(ex.attemptCount is number)
+              ? (inc.attemptCount >= 1 && inc.attemptCount <= 10)
+              : inc.attemptCount == ex.attemptCount + 1))
+        ));
+    }
+
+    function isValidActivityTypesUpdate(data) {
+      return data.conversationId is string && data.conversationId.size() <= 256
+        && data.summary is string && data.summary.size() <= 2000
+        && data.claimToken is string && data.claimToken.size() <= 128
+        && data.recoveryStatus is string && data.recoveryStatus.size() <= 128
+        && data.recoveryReason is string && data.recoveryReason.size() <= 2000
+        && data.errorDetails is string && data.errorDetails.size() <= 4000
+        && data.affectedResourceIds is list && data.affectedResourceIds.size() <= 1000
+        && data.affectedFolderIds is list && data.affectedFolderIds.size() <= 500
+        && data.targetResourceIds is list && data.targetResourceIds.size() <= 1000
+        && data.targetFolderIds is list && data.targetFolderIds.size() <= 500
+        && data.intendedSteps is list && data.intendedSteps.size() <= 2000
+        && data.executedSteps is list && data.executedSteps.size() <= 2000
+        && data.successfulOperations is list && data.successfulOperations.size() <= 2000
+        && data.failedOperations is list && data.failedOperations.size() <= 2000;
+    }
+
+    function isValidActivityTransition(ex, inc, activityId, userId) {
+      return !(ex.status in ['COMPLETED', 'success', 'CANCELLED', 'EXPIRED'])
+        && isValidActivityStatusTransition(ex, inc)
+        && hasOnlyAllowedActivityKeys(inc.diff(ex).affectedKeys())
+        && isValidActivitySecurityCore(inc, activityId, userId)
+        && isValidActivityTypesUpdate(inc)
+        && (!('activityId' in ex) || inc.activityId == ex.activityId)
+        && (!('ownerUid' in ex) || inc.ownerUid == ex.ownerUid)
+        && (!('operationId' in ex) || inc.operationId == ex.operationId)
+        && (!('operationType' in ex) || inc.operationType == ex.operationType)
+        && (!('createdAt' in ex) || inc.createdAt >= ex.createdAt)
+        && (!('timestamp' in ex) || inc.timestamp >= ex.timestamp)
+        && (!('payloadHash' in ex) || ex.payloadHash == '' || inc.payloadHash == ex.payloadHash)
+        && (!('requestHash' in ex) || ex.requestHash == '' || inc.requestHash == ex.requestHash)
+        && (!('attemptCount' in ex) || inc.attemptCount >= ex.attemptCount)
+        && (!('recoveryAttempts' in ex) || inc.recoveryAttempts >= ex.recoveryAttempts);
+    }
+
+    match /users/{userId} {
+      // User root document (owner-only)
+      allow read, write: if isSignedInOwner(userId);
+
+      // Durable operation confirmations (no overlapping wildcard override)
+      match /mimi_confirmations/{opId} {
+        allow get: if isSignedInOwner(userId) && isValidDocId(opId);
+        allow list: if isSignedInOwner(userId);
+        allow create: if isSignedInOwner(userId)
+          && isValidDocId(opId)
+          && isValidConfirmationDoc(incoming(), opId, userId)
+          && incoming().status == 'PENDING'
+          && incoming().keys().hasOnly([
+            'opId', 'userId', 'actionType', 'affectedResourceIds',
+            'targetFolderIds', 'stateHash', 'createdAt', 'expiresAt', 'status'
+          ]);
+        allow update: if isSignedInOwner(userId)
+          && isValidDocId(opId)
+          && existing().status == 'PENDING'
+          && isValidConfirmationDoc(incoming(), opId, userId)
+          && incoming().opId == existing().opId
+          && incoming().userId == existing().userId
+          && incoming().actionType == existing().actionType
+          && incoming().affectedResourceIds == existing().affectedResourceIds
+          && incoming().targetFolderIds == existing().targetFolderIds
+          && incoming().stateHash == existing().stateHash
+          && incoming().createdAt == existing().createdAt
+          && incoming().expiresAt == existing().expiresAt
+          && (
+            (
+              incoming().status == 'CONSUMED'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'consumedAt'])
+              && request.time.toMillis() <= existing().expiresAt
+            ) || (
+              incoming().status == 'CANCELLED'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelledAt'])
+              && incoming().cancelledAt >= existing().createdAt
+            ) || (
+              incoming().status == 'EXPIRED'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'expiredAt'])
+              && request.time.toMillis() >= existing().expiresAt
+              && incoming().expiredAt >= existing().expiresAt
+            )
+          );
+        allow delete: if false;
+      }
+
+      // Durable activity log & execution journal (no overlapping wildcard override)
+      match /mimi_activity/{activityId} {
+        allow get: if isSignedInOwner(userId) && isValidDocId(activityId);
+        allow list: if isSignedInOwner(userId);
+        allow create: if isSignedInOwner(userId)
+          && isValidDocId(activityId)
+          && isValidActivityCreate(incoming(), activityId, userId);
+        allow update: if isSignedInOwner(userId)
+          && isValidDocId(activityId)
+          && isValidActivityTransition(existing(), incoming(), activityId, userId);
+        allow delete: if false;
+      }
+
+      // Preserve Android-Web vault sync (sync/diary_vault), resources, resource_contents,
+      // resource_search_index, mimi_conversations (+ messages), mimi_memories, and Android subcollections,
+      // while explicitly excluding mimi_confirmations and mimi_activity to prevent OR-override.
+      match /{collectionId}/{rest=**} {
+        allow read, write: if !(collectionId in ['mimi_confirmations', 'mimi_activity'])
+          && isSignedInOwner(userId);
+      }
+    }
+  }
+}

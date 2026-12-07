@@ -28,6 +28,7 @@ import {
   saveConfirmationRecord,
   cancelConfirmationRecord,
   consumeConfirmationTransaction,
+  getConfirmationRecord,
 } from './firebase-client.js';
 import {
   executeManagedOperation,
@@ -448,6 +449,7 @@ function getManagedControllerDeps() {
     commitVaultDelta,
     saveActivityRecord,
     getActivityRecord,
+    getConfirmationRecord,
     reserveOperation: reserveOperationTransaction,
     updateJournal: updateActivityJournalStepTransaction,
     upsertResourceRecord,
@@ -1822,7 +1824,7 @@ async function openDiagnosticsModal() {
       ? `<div class="preview-notice" style="margin-top:8px;">
           <strong>Firestore Rules Notice:</strong> Some subcollections returned warnings:<br>
           <code>${escapeHtml(diagnostics.subcollectionWarnings.join(' | '))}</code><br>
-          <span style="font-size:11.5px;">Ensure Firestore rules allow <code>match /users/{userId}/{document=**} { allow read, write: if request.auth != null && request.auth.uid == userId; }</code></span>
+          <span style="font-size:11.5px;">Ensure Firestore rules allow authenticated owner access to subcollections with dedicated protections for <code>mimi_confirmations</code> and <code>mimi_activity</code>.</span>
         </div>`
       : '';
 

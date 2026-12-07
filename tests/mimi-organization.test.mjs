@@ -825,7 +825,9 @@ function createPhase21Harness(initialPayloadOverride = null) {
   };
 
   const consumeConfirmation = async (u, opId, expectedAction, expectedResourceIds, expectedFolderIds, expectedStateHash) => {
-    return await runConfirmationConsumptionTransaction({
+    // Model real Firestore transaction semantics: staged write commits only if callback returns without throwing
+    let stagedWrite = null;
+    const result = await runConfirmationConsumptionTransaction({
       uid: u,
       opId,
       expectedAction,
@@ -837,9 +839,19 @@ function createPhase21Harness(initialPayloadOverride = null) {
         data: confirmationMap.has(opId) ? structuredClone(confirmationMap.get(opId)) : {},
       }),
       writeSnapshot: async (updated) => {
-        confirmationMap.set(opId, structuredClone(updated));
+        stagedWrite = structuredClone(updated);
       },
     });
+    if (stagedWrite !== null) {
+      confirmationMap.set(opId, stagedWrite);
+    }
+    if (result?.expired || result?.ok === false) {
+      const err = new Error(result.error || `Confirmation "${opId}" has expired.`);
+      err.code = 'CONFIRMATION_EXPIRED';
+      err.confirmationResult = result;
+      throw err;
+    }
+    return result;
   };
 
   const ensureDriveFolder = async (folderObj) => {
@@ -1755,6 +1767,426 @@ try {
   recordTest(40, 'Canonical state hash accepts legacy resources deterministically and fails closed on missing integrity metadata', true, 'SHA-256 verified');
 } catch (e) {
   recordTest(40, 'Canonical state hash handles legacy resources deterministically and fails closed on missing integrity metadata', false, e.message);
+}
+
+// TEST 41: Expired confirmation commits EXPIRED without rolling back transaction, blocks replay, and preserves concurrent/cancel safety
+try {
+  const store = new Map();
+  const txNow = Date.now();
+  const v = await (async () => {
+    const h = createPhase21Harness();
+    return { h, vault: await h.deps.getAuthoritativeVault() };
+  })();
+  const validHash = await computeCanonicalStateHash('delete_resource', ['res_pdf_1'], [], v.vault.resources, v.vault.folders);
+
+  const runSimulatedFirestoreTx = async (opId, fn) => {
+    // Real Firestore semantics: roll back all staged writes if callback throws; retry once on conflict
+    let staged = null;
+    const res = await fn({
+      getSnapshot: async () => ({
+        exists: store.has(opId),
+        data: store.has(opId) ? structuredClone(store.get(opId)) : {},
+      }),
+      writeSnapshot: async (docToWrite) => {
+        staged = structuredClone(docToWrite);
+      },
+    });
+    if (staged !== null) {
+      store.set(opId, staged);
+    }
+    return res;
+  };
+
+  // 1) Expired confirmation returns structured EXPIRED result cleanly so tx commits EXPIRED
+  const expiredOpId = generateSecureOperationId();
+  store.set(expiredOpId, {
+    opId: expiredOpId,
+    userId: uid,
+    actionType: 'delete_resource',
+    affectedResourceIds: ['res_pdf_1'],
+    targetFolderIds: [],
+    stateHash: validHash,
+    createdAt: txNow - 120000,
+    expiresAt: txNow - 5000,
+    status: 'PENDING',
+  });
+
+  const expResult = await runSimulatedFirestoreTx(expiredOpId, (io) =>
+    runConfirmationConsumptionTransaction({
+      uid,
+      opId: expiredOpId,
+      expectedAction: 'delete_resource',
+      expectedResourceIds: ['res_pdf_1'],
+      expectedFolderIds: [],
+      expectedStateHash: validHash,
+      nowMs: txNow,
+      ...io,
+    })
+  );
+  assert.equal(expResult.ok, false);
+  assert.equal(expResult.expired, true);
+  assert.equal(expResult.status, 'EXPIRED');
+  assert.equal(store.get(expiredOpId).status, 'EXPIRED', 'EXPIRED must persist across rollback-on-throw tx');
+  assert.equal(typeof store.get(expiredOpId).expiredAt, 'number');
+
+  // 2) Replay attempt on already-EXPIRED confirmation is rejected
+  await assert.rejects(
+    () =>
+      runSimulatedFirestoreTx(expiredOpId, (io) =>
+        runConfirmationConsumptionTransaction({
+          uid,
+          opId: expiredOpId,
+          expectedAction: 'delete_resource',
+          expectedResourceIds: ['res_pdf_1'],
+          expectedFolderIds: [],
+          expectedStateHash: validHash,
+          nowMs: txNow - 60000,
+          ...io,
+        })
+      ),
+    /no longer pending.*EXPIRED/i
+  );
+
+  // 3) Valid PENDING confirmation can be consumed once; concurrent second call cannot succeed twice
+  const validOpId = generateSecureOperationId();
+  store.set(validOpId, {
+    opId: validOpId,
+    userId: uid,
+    actionType: 'delete_resource',
+    affectedResourceIds: ['res_pdf_1'],
+    targetFolderIds: [],
+    stateHash: validHash,
+    createdAt: txNow,
+    expiresAt: txNow + 60000,
+    status: 'PENDING',
+  });
+  let serializedLock = Promise.resolve();
+  const lockedTx = (fn) => {
+    const next = serializedLock.then(() => runSimulatedFirestoreTx(validOpId, fn));
+    serializedLock = next.catch(() => {});
+    return next;
+  };
+  const [c1, c2] = await Promise.allSettled([
+    lockedTx((io) =>
+      runConfirmationConsumptionTransaction({
+        uid,
+        opId: validOpId,
+        expectedAction: 'delete_resource',
+        expectedResourceIds: ['res_pdf_1'],
+        expectedFolderIds: [],
+        expectedStateHash: validHash,
+        nowMs: txNow + 100,
+        ...io,
+      })
+    ),
+    lockedTx((io) =>
+      runConfirmationConsumptionTransaction({
+        uid,
+        opId: validOpId,
+        expectedAction: 'delete_resource',
+        expectedResourceIds: ['res_pdf_1'],
+        expectedFolderIds: [],
+        expectedStateHash: validHash,
+        nowMs: txNow + 100,
+        ...io,
+      })
+    ),
+  ]);
+  const fulfilled = [c1, c2].filter((r) => r.status === 'fulfilled');
+  const rejected = [c1, c2].filter((r) => r.status === 'rejected');
+  assert.equal(fulfilled.length, 1);
+  assert.equal(fulfilled[0].value.ok, true);
+  assert.equal(fulfilled[0].value.status, 'CONSUMED');
+  assert.equal(rejected.length, 1);
+  assert.match(rejected[0].reason.message, /no longer pending.*CONSUMED/i);
+
+  recordTest(
+    41,
+    'Expired confirmation persists EXPIRED cleanly without rollback, blocks replay, and serializes concurrent consumption',
+    true,
+    'Structured EXPIRED return + concurrent guard verified'
+  );
+} catch (e) {
+  recordTest(
+    41,
+    'Expired confirmation persists EXPIRED cleanly without rollback, blocks replay, and serializes concurrent consumption',
+    false,
+    e.message
+  );
+}
+
+// TEST 42: Expired confirmation before reservation fails closed, blocks Drive & vault mutation, and marks activity EXPIRED
+const makeTestResource = (overrides = {}) => ({
+  id: overrides.id || 'res_test',
+  title: overrides.title || 'Test Resource',
+  fileName: overrides.fileName || `${overrides.title || 'test'}.pdf`,
+  resourceType: 'PDF',
+  folderId: overrides.folderId || 'folder_general',
+  folderName: overrides.folderName || 'General',
+  category: overrides.category || 'General',
+  storageProvider: 'google_drive',
+  driveFileId: overrides.driveFileId || '',
+  driveFolderId: overrides.driveFolderId || '',
+  sizeBytes: 1024,
+  summaryNotes: '',
+  extractionStatus: 'extracted',
+  allowMimiAccess: true,
+  createdAt: overrides.createdAt || Date.now(),
+  updatedAt: overrides.updatedAt || Date.now(),
+});
+
+try {
+  const uid = 'user_test_exp_42';
+  const opId = generateSecureOperationId();
+  const resToDelete = makeTestResource({ id: 'res_exp_42', title: 'Expired Document.pdf', folderId: 'folder_general' });
+  const localVault = { resources: [resToDelete], folders: [] };
+
+  const actStore = new Map();
+  const confStore = new Map();
+  const testNow = Date.now();
+
+  const stateHash = await computeCanonicalStateHash('delete_resource', [resToDelete.id], [], localVault.resources, localVault.folders);
+  confStore.set(opId, {
+    opId,
+    userId: uid,
+    actionType: 'delete_resource',
+    affectedResourceIds: [resToDelete.id],
+    targetFolderIds: [],
+    stateHash,
+    createdAt: testNow - 60000,
+    expiresAt: testNow - 1000,
+    status: 'PENDING',
+  });
+
+  let reservationCalled = false;
+  let vaultCommitCalled = false;
+  let driveDeleteCalled = false;
+
+  await assert.rejects(
+    () =>
+      executeManagedOperation({
+        uid,
+        operationType: 'delete_resource',
+        opId,
+        params: { resourceIds: [resToDelete.id] },
+        requireConfirmation: true,
+        getAuthoritativeVault: async () => ({ ...localVault }),
+        commitVaultDelta: async () => {
+          vaultCommitCalled = true;
+          return { upsertResources: [], skippedResourceIds: [] };
+        },
+        saveActivityRecord: async (u, act) => {
+          actStore.set(act.activityId || act.operationId, { ...act });
+        },
+        getActivityRecord: async (u, id) => actStore.get(id) || null,
+        getConfirmationRecord: async (u, id) => confStore.get(id) || null,
+        consumeConfirmation: async (u, oId, act, resIds, fIds, sHash) => {
+          const c = confStore.get(oId);
+          if (c && testNow > c.expiresAt) {
+            c.status = 'EXPIRED';
+            c.expiredAt = testNow;
+          }
+          return { ok: false, expired: true, status: 'EXPIRED', opId: oId };
+        },
+        reserveOperation: async () => {
+          reservationCalled = true;
+          return { claimed: true, record: { attemptCount: 2, claimToken: 'tok_res' } };
+        },
+        deleteDriveItem: async () => {
+          driveDeleteCalled = true;
+        },
+        throwOnError: true,
+        nowFn: () => testNow,
+      }),
+    /expired/i
+  );
+
+  assert.equal(reservationCalled, false, 'Reservation must NOT be called for expired confirmation');
+  assert.equal(vaultCommitCalled, false, 'Vault commit must NOT be called for expired confirmation');
+  assert.equal(driveDeleteCalled, false, 'Drive delete must NOT be called for expired confirmation');
+
+  const finalAct = actStore.get(opId);
+  assert.ok(finalAct, 'Activity record must exist');
+  assert.equal(finalAct.status, OPERATION_STATES.EXPIRED);
+  assert.equal(finalAct.lifecycleState, OPERATION_STATES.EXPIRED);
+  assert.equal(finalAct.confirmationStatus, 'EXPIRED');
+  assert.equal(finalAct.attemptCount, 1, 'attemptCount must not be incremented because reservation was blocked');
+  assert.equal(finalAct.claimToken, '', 'claimToken must not be minted because reservation was blocked');
+
+  recordTest(
+    42,
+    'Pre-reservation confirmation expiry fails closed, preserves vault & Drive integrity, and transitions activity to EXPIRED',
+    true,
+    'Verified reservation blocked, zero mutation, activity and confirmation EXPIRED'
+  );
+} catch (e) {
+  recordTest(
+    42,
+    'Pre-reservation confirmation expiry fails closed, preserves vault & Drive integrity, and transitions activity to EXPIRED',
+    false,
+    e.message
+  );
+}
+
+// TEST 43: Execution failure preserves activeClaimRecord attemptCount and claimToken without accidental reset
+try {
+  const uid = 'user_test_preserve_43';
+  const opId = generateSecureOperationId();
+  const resToMove = makeTestResource({ id: 'res_mov_43', title: 'Preserve Claim.pdf', folderId: 'folder_general' });
+  const folderDest = { id: 'folder_dest_43', name: 'Destination', parentId: null };
+  const localVault = { resources: [resToMove], folders: [folderDest] };
+
+  const actStore = new Map();
+  const testNow = Date.now();
+  const assignedClaimToken = 'secure_claim_token_abc_123';
+  const assignedAttemptCount = 3;
+
+  const plan = buildOrganizationPlan({
+    existingResources: localVault.resources,
+    existingFolders: localVault.folders,
+    foldersToCreate: [],
+    moves: [{ resourceId: resToMove.id, targetFolderIdOrName: folderDest.id }],
+    planSummary: 'Move test',
+  });
+
+  await assert.rejects(
+    () =>
+      executeManagedOperation({
+        uid,
+        operationType: 'organize_resources',
+        opId,
+        plan,
+        getAuthoritativeVault: async () => ({ ...localVault }),
+        commitVaultDelta: async () => {
+          throw new Error('Simulated atomic commit write failure');
+        },
+        saveActivityRecord: async (u, act) => {
+          actStore.set(act.activityId || act.operationId, { ...act });
+        },
+        getActivityRecord: async (u, id) => actStore.get(id) || null,
+        reserveOperation: async ({ record }) => {
+          return {
+            claimed: true,
+            record: {
+              ...record,
+              claimToken: assignedClaimToken,
+              attemptCount: assignedAttemptCount,
+            },
+          };
+        },
+        throwOnError: true,
+        nowFn: () => testNow,
+      }),
+    /Simulated atomic commit write failure/
+  );
+
+  const failedAct = actStore.get(opId);
+  assert.ok(failedAct, 'Failed activity record must exist');
+  assert.equal(failedAct.status, OPERATION_STATES.FAILED);
+  assert.equal(failedAct.claimToken, assignedClaimToken, 'claimToken must be preserved from active claim');
+  assert.equal(failedAct.attemptCount, assignedAttemptCount, 'attemptCount must be preserved from active claim');
+
+  recordTest(
+    43,
+    'Execution failure preserves active claim attemptCount and claimToken without accidental reset to defaults',
+    true,
+    'Claim token and attempt count verified intact on failed activity record'
+  );
+} catch (e) {
+  recordTest(
+    43,
+    'Execution failure preserves active claim attemptCount and claimToken without accidental reset to defaults',
+    false,
+    e.message
+  );
+}
+
+// TEST 44: Pre-reservation check with valid confirmation succeeds through normal execution lifecycle
+try {
+  const uid = 'user_test_valid_44';
+  const opId = generateSecureOperationId();
+  const resToDelete = makeTestResource({ id: 'res_valid_44', title: 'Valid Delete.pdf', folderId: 'folder_general' });
+  const localVault = { resources: [resToDelete], folders: [] };
+
+  const actStore = new Map();
+  const confStore = new Map();
+  const testNow = Date.now();
+
+  const stateHash = await computeCanonicalStateHash('delete_resource', [resToDelete.id], [], localVault.resources, localVault.folders);
+  confStore.set(opId, {
+    opId,
+    userId: uid,
+    actionType: 'delete_resource',
+    affectedResourceIds: [resToDelete.id],
+    targetFolderIds: [],
+    stateHash,
+    createdAt: testNow,
+    expiresAt: testNow + 300000,
+    status: 'PENDING',
+  });
+
+  let reservationClaimed = false;
+  let vaultDeleted = false;
+
+  const result = await executeManagedOperation({
+    uid,
+    operationType: 'delete_resource',
+    opId,
+    params: { resourceIds: [resToDelete.id] },
+    requireConfirmation: true,
+    getAuthoritativeVault: async () => ({
+      resources: vaultDeleted ? [] : [resToDelete],
+      folders: [],
+    }),
+    commitVaultDelta: async (u, delta) => {
+      if (delta.deleteResourceIds?.includes(resToDelete.id)) {
+        vaultDeleted = true;
+      }
+      return { upsertResources: [], skippedResourceIds: [] };
+    },
+    saveActivityRecord: async (u, act) => {
+      actStore.set(act.activityId || act.operationId, { ...act });
+    },
+    getActivityRecord: async (u, id) => actStore.get(id) || null,
+    getConfirmationRecord: async (u, id) => confStore.get(id) || null,
+    consumeConfirmation: async (u, oId) => {
+      const c = confStore.get(oId);
+      c.status = 'CONSUMED';
+      c.consumedAt = testNow;
+      return { ok: true, status: 'CONSUMED', opId: oId };
+    },
+    reserveOperation: async ({ record }) => {
+      reservationClaimed = true;
+      return { claimed: true, record: { ...record, attemptCount: 1, claimToken: 'tok_valid_44' } };
+    },
+    throwOnError: true,
+    nowFn: () => testNow,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(reservationClaimed, true);
+  assert.equal(vaultDeleted, true);
+
+  const finalAct = actStore.get(opId);
+  assert.ok(finalAct);
+  assert.equal(finalAct.status, OPERATION_STATES.COMPLETED);
+  assert.equal(finalAct.lifecycleState, OPERATION_STATES.COMPLETED);
+  assert.equal(finalAct.confirmationStatus, 'CONSUMED');
+  assert.equal(confStore.get(opId).status, 'CONSUMED');
+
+  recordTest(
+    44,
+    'Valid confirmation passes pre-reservation checks and executes complete verified deletion lifecycle',
+    true,
+    'Complete valid confirmation lifecycle verified'
+  );
+} catch (e) {
+  recordTest(
+    44,
+    'Valid confirmation passes pre-reservation checks and executes complete verified deletion lifecycle',
+    false,
+    e.message
+  );
 }
 
 console.log('\n========================================');

@@ -1213,8 +1213,14 @@ export function createMimiController({
           const confirmHtml =
             Array.isArray(m.pendingConfirmations) && m.pendingConfirmations.length > 0
               ? m.pendingConfirmations
-                  .map(
-                    (pc) => `
+                  .map((pc) => {
+                    const now = Date.now();
+                    const isExpired = !pc.resolved && pc.expiresAt && now > Number(pc.expiresAt);
+                    if (isExpired) {
+                      pc.resolved = true;
+                      pc.resolutionText = 'Confirmation expired. Request the operation again if still needed.';
+                    }
+                    return `
                 <div class="confirm-action-card" data-confirm-card="${escapeHtml(pc.id)}">
                   <div><strong>Confirm Deletion:</strong> ${escapeHtml(pc.targetType)} "${escapeHtml(pc.targetName)}"</div>
                   <div style="font-size:11px; color:var(--ink-secondary);">${escapeHtml(pc.reason)}</div>
@@ -1226,8 +1232,8 @@ export function createMimiController({
                           <button class="pixel-btn" data-confirm-no="${escapeHtml(pc.id)}">CANCEL</button>
                         </div>`
                   }
-                </div>`
-                  )
+                </div>`;
+                  })
                   .join('')
               : '';
 
@@ -1270,6 +1276,18 @@ export function createMimiController({
         const msg = activeMessages.find((m) => m.pendingConfirmations?.some((p) => p.id === cid));
         const pc = msg?.pendingConfirmations?.find((p) => p.id === cid);
         if (!pc || pc.resolved) return;
+        const now = Date.now();
+        if (pc.expiresAt && now > Number(pc.expiresAt)) {
+          pc.resolved = true;
+          pc.resolutionText = 'Confirmation expired. Request the operation again if still needed.';
+          onToast?.(pc.resolutionText, 'error');
+          const currentUid = getUid();
+          if (currentUid && activeConvId && msg?.id) {
+            await saveConversationMessage(currentUid, activeConvId, msg).catch(() => {});
+          }
+          renderMessages();
+          return;
+        }
         try {
           const delArg = {
             targetId: pc.targetId,
@@ -1290,7 +1308,10 @@ export function createMimiController({
           }
         } catch (err) {
           pc.resolved = true;
-          pc.resolutionText = `Delete failed: ${err?.message || 'Error'}`;
+          const isExpired = err?.code === 'CONFIRMATION_EXPIRED' || err?.confirmationResult?.expired || String(err?.message || '').toLowerCase().includes('expired');
+          pc.resolutionText = isExpired
+            ? 'Confirmation expired. Request the operation again if still needed.'
+            : `Delete failed: ${err?.message || 'Error'}`;
           onToast?.(pc.resolutionText, 'error');
         }
         const currentUid = getUid();

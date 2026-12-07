@@ -156,7 +156,7 @@ export async function computeCanonicalRequestHash(
 const VALID_STATE_TRANSITIONS = {
   PLANNED: ['AWAITING_CONFIRMATION', 'EXECUTING', 'CANCELLED', 'EXPIRED', 'FAILED'],
   AWAITING_CONFIRMATION: ['EXECUTING', 'CANCELLED', 'EXPIRED', 'FAILED'],
-  EXECUTING: ['VERIFYING', 'RECOVERY_REQUIRED', 'PARTIALLY_COMPLETED', 'FAILED'],
+  EXECUTING: ['VERIFYING', 'RECOVERY_REQUIRED', 'PARTIALLY_COMPLETED', 'FAILED', 'EXPIRED'],
   VERIFYING: ['COMPLETED', 'PARTIALLY_COMPLETED', 'RECOVERY_REQUIRED', 'FAILED'],
   COMPLETED: [],
   PARTIALLY_COMPLETED: ['RECOVERING', 'RECOVERY_REQUIRED', 'COMPLETED', 'FAILED'],
@@ -311,6 +311,7 @@ export async function runOperationReservationTransaction({
         status: OPERATION_STATES.RECOVERING,
         claimToken: generateSecureTokenHex(8),
         attemptCount: (Number(existing.attemptCount) || 1) + 1,
+        recoveryAttempts: Math.max(Number(existing.recoveryAttempts) || 0, Number(record?.recoveryAttempts) || 0),
         updatedAt: nowMs,
       };
       await writeSnapshot(claimedRecord);
@@ -333,6 +334,7 @@ export async function runOperationReservationTransaction({
         status: nextStatus,
         claimToken: generateSecureTokenHex(8),
         attemptCount: (Number(existing.attemptCount) || 1) + 1,
+        recoveryAttempts: Math.max(Number(existing.recoveryAttempts) || 0, Number(record?.recoveryAttempts) || 0),
         updatedAt: nowMs,
       };
       await writeSnapshot(claimedRecord);
@@ -409,8 +411,17 @@ export async function runConfirmationConsumptionTransaction({
     );
   }
   if (nowMs > Number(data.expiresAt)) {
-    await writeSnapshot({ ...data, status: 'EXPIRED', expiredAt: nowMs });
-    throw new Error(`Confirmation "${opId}" has expired.`);
+    const expiredAtVal = Math.max(nowMs, Number(data.expiresAt));
+    const expired = { ...data, status: 'EXPIRED', expiredAt: expiredAtVal };
+    await writeSnapshot(expired);
+    return {
+      ok: false,
+      expired: true,
+      status: 'EXPIRED',
+      opId,
+      confirmation: expired,
+      error: `Confirmation "${opId}" has expired.`,
+    };
   }
 
   const normDataAction = normalizeOperationActionType(data.actionType);
@@ -443,7 +454,7 @@ export async function runConfirmationConsumptionTransaction({
 
   const consumed = { ...data, status: 'CONSUMED', consumedAt: nowMs };
   await writeSnapshot(consumed);
-  return { ok: true, confirmed: consumed };
+  return { ok: true, expired: false, status: 'CONSUMED', confirmed: consumed };
 }
 
 // Pre-flight planning: validates all targets, detects ambiguities, and compiles beforeState
@@ -1227,6 +1238,7 @@ export async function executeManagedOperation({
   logicalOperationId = null,
   requireConfirmation = false,
   consumeConfirmation = null,
+  getConfirmationRecord = null,
   getAuthoritativeVault,
   commitVaultDelta,
   saveActivityRecord,
@@ -1666,8 +1678,66 @@ export async function executeManagedOperation({
     return failClosed(hashErr);
   }
 
-  // Step 4: Construct Intended Steps & Atomically Claim Operation for Execution (prevents concurrent race)
+  // Step 3.5: Pre-reservation Confirmation Expiry Check
   const intendedSteps = buildIntendedStepsForOperation(operationType, spec, { driveTokenValid });
+  if (confirmationMandatory) {
+    let confSnap = null;
+    if (typeof getConfirmationRecord === 'function') {
+      confSnap = await getConfirmationRecord(uid, effectiveOpId).catch(() => null);
+    }
+    const nowMs = nowFn();
+    const isExpired = confSnap && (confSnap.status === 'EXPIRED' || (confSnap.expiresAt && nowMs > Number(confSnap.expiresAt)));
+    if (isExpired) {
+      if (confSnap.status !== 'EXPIRED' && typeof consumeConfirmation === 'function') {
+        await consumeConfirmation(uid, effectiveOpId, normalizedAction, affectedResourceIds, targetFolderIds, payloadHash).catch(() => {});
+      }
+      const existingAct = typeof getActivityRecord === 'function' ? await getActivityRecord(uid, effectiveOpId).catch(() => null) : null;
+      const expiredRecord = {
+        ...(existingAct || {}),
+        activityId,
+        operationId: effectiveOpId,
+        conversationId,
+        operationType,
+        payloadHash: payloadHash || existingAct?.payloadHash || '',
+        requestHash: requestHash || existingAct?.requestHash || '',
+        status: OPERATION_STATES.EXPIRED,
+        lifecycleState: OPERATION_STATES.EXPIRED,
+        confirmationStatus: 'EXPIRED',
+        summary: summary || existingAct?.summary || 'Operation expired before execution.',
+        affectedResourceIds,
+        affectedFolderIds: targetFolderIds,
+        targetResourceIds: affectedResourceIds,
+        targetFolderIds,
+        intendedChanges: spec?.expectedStateSummary || existingAct?.intendedChanges || {},
+        intendedSteps: intendedSteps || existingAct?.intendedSteps || [],
+        executedSteps: existingAct?.executedSteps || [],
+        firestoreStatus: 'skipped',
+        driveStatus: 'skipped',
+        recoveryRequired: false,
+        recoveryStatus: '',
+        recoveryReason: '',
+        recoveryAttempts: existingAct?.recoveryAttempts || 0,
+        claimToken: existingAct?.claimToken || '',
+        attemptCount: existingAct?.attemptCount || 1,
+        beforeState: spec?.beforeState || existingAct?.beforeState || {},
+        afterState: existingAct?.afterState || {},
+        successfulOperations: existingAct?.successfulOperations || [],
+        failedOperations: [`Confirmation "${effectiveOpId}" has expired.`],
+        verificationResults: { verified: false, issues: [`Confirmation "${effectiveOpId}" has expired.`] },
+        errorDetails: `Confirmation "${effectiveOpId}" has expired.`,
+        createdAt: existingAct?.createdAt || now,
+        timestamp: existingAct?.timestamp || now,
+        updatedAt: nowMs,
+      };
+      await saveActivityRecord(uid, expiredRecord).catch(() => {});
+      const expErr = new Error(`Confirmation "${effectiveOpId}" has expired.`);
+      expErr.code = 'CONFIRMATION_EXPIRED';
+      expErr.confirmationResult = { ok: false, expired: true, status: 'EXPIRED', opId: effectiveOpId };
+      return failClosed(expErr);
+    }
+  }
+
+  // Step 4: Construct Initial Record & Atomically Claim Operation for Execution (prevents concurrent race)
   const initialRecord = {
     activityId,
     operationId: effectiveOpId,
@@ -1699,6 +1769,8 @@ export async function executeManagedOperation({
     recoveryRequired: false,
     errorDetails: '',
   };
+
+  let activeClaimRecord = initialRecord;
 
   if (typeof reserveOperation === 'function') {
     const claim = await reserveOperation({
@@ -1740,6 +1812,9 @@ export async function executeManagedOperation({
         activity: claim.record,
       };
     }
+    if (claim?.record) {
+      activeClaimRecord = claim.record;
+    }
   } else if (typeof getActivityRecord === 'function') {
     const fallbackClaim = await runOperationReservationTransaction({
       uid,
@@ -1779,6 +1854,9 @@ export async function executeManagedOperation({
         activity: fallbackClaim.record,
       };
     }
+    if (fallbackClaim?.record) {
+      activeClaimRecord = fallbackClaim.record;
+    }
   } else {
     await saveActivityRecord(uid, initialRecord).catch(() => {});
   }
@@ -1786,7 +1864,7 @@ export async function executeManagedOperation({
   // Step 5: Consume Durable Confirmation Atomically if required
   if (confirmationMandatory) {
     try {
-      await consumeConfirmation(
+      const confResult = await consumeConfirmation(
         uid,
         effectiveOpId,
         normalizedAction,
@@ -1794,13 +1872,21 @@ export async function executeManagedOperation({
         targetFolderIds,
         payloadHash
       );
+      if (confResult?.expired || confResult?.ok === false) {
+        const expErr = new Error(confResult?.error || `Confirmation "${effectiveOpId}" has expired.`);
+        expErr.code = 'CONFIRMATION_EXPIRED';
+        expErr.confirmationResult = confResult;
+        throw expErr;
+      }
     } catch (confErr) {
-      validateStateTransition(OPERATION_STATES.EXECUTING, OPERATION_STATES.FAILED);
+      const isExp = confErr?.code === 'CONFIRMATION_EXPIRED' || confErr?.confirmationResult?.expired || String(confErr?.message || '').toLowerCase().includes('expired');
+      const errState = isExp ? OPERATION_STATES.EXPIRED : OPERATION_STATES.FAILED;
+      validateStateTransition(OPERATION_STATES.EXECUTING, errState);
       const failedRecord = {
-        ...initialRecord,
-        status: OPERATION_STATES.FAILED,
-        lifecycleState: OPERATION_STATES.FAILED,
-        confirmationStatus: 'REJECTED',
+        ...activeClaimRecord,
+        status: errState,
+        lifecycleState: errState,
+        confirmationStatus: isExp ? 'EXPIRED' : 'REJECTED',
         errorDetails: confErr?.message || 'Confirmation consumption failed.',
         failedOperations: [confErr?.message || 'Confirmation consumption failed.'],
         verificationResults: { verified: false, issues: [confErr?.message || 'Confirmation failed'] },
@@ -1812,7 +1898,7 @@ export async function executeManagedOperation({
   }
 
   let journalDoc = {
-    ...initialRecord,
+    ...activeClaimRecord,
     status: legacyActivityStatus ? 'in_progress' : OPERATION_STATES.EXECUTING,
     lifecycleState: OPERATION_STATES.EXECUTING,
     startedAt: nowFn(),
@@ -2560,6 +2646,7 @@ export async function executeManagedOperation({
     const legacyErrStatus = needsRecovery && successfulOperations.length > 0 ? 'partial' : 'failed';
 
     const errorRecord = {
+      ...activeClaimRecord,
       ...journalDoc,
       status: legacyActivityStatus ? legacyErrStatus : terminalState,
       lifecycleState: terminalState,

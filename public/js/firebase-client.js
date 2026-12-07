@@ -973,7 +973,7 @@ export async function consumeConfirmationTransaction(
   if (!db || !uid || !opId) throw new Error('Invalid parameters for confirmation consumption.');
   const confRef = doc(db, 'users', uid, 'mimi_confirmations', opId);
 
-  return await runTransaction(db, async (tx) => {
+  const result = await runTransaction(db, async (tx) => {
     return await runConfirmationConsumptionTransaction({
       uid,
       opId,
@@ -990,6 +990,27 @@ export async function consumeConfirmationTransaction(
       },
     });
   });
+
+  if (result?.expired || result?.ok === false) {
+    const err = new Error(result.error || `Confirmation "${opId}" has expired.`);
+    err.code = 'CONFIRMATION_EXPIRED';
+    err.confirmationResult = result;
+    throw err;
+  }
+
+  return result;
+}
+
+export async function getConfirmationRecord(uid, opId, { serverOnly = true } = {}) {
+  if (!db || !uid || !opId) return null;
+  const confRef = doc(db, 'users', uid, 'mimi_confirmations', opId);
+  try {
+    const snap = serverOnly ? await getDocFromServer(confRef) : await getDoc(confRef);
+    return snap.exists() ? snap.data() : null;
+  } catch (err) {
+    const snap = await getDoc(confRef).catch(() => null);
+    return snap && snap.exists() ? snap.data() : null;
+  }
 }
 
 

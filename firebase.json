@@ -1,0 +1,6 @@
+{
+  "firestore": {
+    "rules": "firestore.rules",
+    "database": "ai-studio-android-softhott-48573ea7-6f13-4acc-9db8-68294f96c7de"
+  }
+}
